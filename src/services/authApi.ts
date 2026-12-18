@@ -476,3 +476,61 @@ export function savePaynowCredentialsApi(
     token
   );
 }
+
+// ================= CUSTOMER SAVED PROFILE & DATABASE STATS =================
+
+export interface CustomerSavedProfile {
+  email: string;
+  firstName: string;
+  lastName: string;
+  phone: string;
+  clubOrTeam?: string;
+  address: string;
+  apartment?: string;
+  city: string;
+  country: string;
+  updatedAt?: string;
+}
+
+export interface ServerDatabaseStats {
+  engine: string;
+  status: 'connected';
+  migratedFromJson: boolean;
+  lastUpdatedAt: string;
+  tableCounts: {
+    users: number;
+    customerProfiles: number;
+    rightsProfiles: number;
+    products: number;
+    productPatches: number;
+    deletedProducts: number;
+    orders: number;
+    stockAlarms: number;
+    paynowTransactions: number;
+    syncLogs: number;
+    wooProductLinks: number;
+    wooOrderLinks: number;
+  };
+}
+
+export function fetchCustomerProfileOnServerApi(
+  token: string
+): Promise<{ profile: CustomerSavedProfile | null }> {
+  return apiJson('/api/customer/profile', {}, token);
+}
+
+export function saveCustomerProfileOnServerApi(
+  token: string,
+  profile: CustomerSavedProfile
+): Promise<{ profile: CustomerSavedProfile }> {
+  return apiJson(
+    '/api/customer/profile',
+    { method: 'PUT', body: JSON.stringify(profile) },
+    token
+  );
+}
+
+export function fetchDatabaseStatsApi(token: string): Promise<ServerDatabaseStats> {
+  return apiJson('/api/store/database/stats', {}, token);
+}
+

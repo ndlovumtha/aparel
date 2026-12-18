@@ -16,12 +16,14 @@ import {
   dispatchOrderOnServer,
   getAccountById,
   getBootstrapStatus,
+  getCustomerProfileOnServer,
   getEffectiveServerProducts,
   getOperationsSnapshot,
   getOrderShippingOnServer,
   getOrderTrackingOnServer,
   getOrdersForUser,
   getPublicStoreOverlay,
+  getServerDatabaseStats,
   HttpError,
   listRightsProfiles,
   listStaffAccounts,
@@ -30,6 +32,7 @@ import {
   revokeSessionToken,
   runCommerceAuditOnServer,
   saveCommerceConfigOnServer,
+  saveCustomerProfileOnServer,
   savePaynowCredentialsOnServer,
   saveWooCredentialsOnServer,
   sendStockAlarmOnServer,
@@ -327,7 +330,12 @@ export function registerApiRoutes(app: Express): void {
   app.use('/api/integrations/woocommerce/webhook', express.urlencoded({ extended: false, limit: '64kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok' });
+    try {
+      const dbStats = getServerDatabaseStats();
+      res.json({ status: 'ok', database: dbStats.engine, storageStatus: dbStats.status });
+    } catch {
+      res.status(500).json({ status: 'error', database: 'unavailable' });
+    }
   });
 
   // ================= AUTH & FIRST-RUN SUPERUSER BOOTSTRAP =================
@@ -552,6 +560,18 @@ export function registerApiRoutes(app: Express): void {
     (req: AuthenticatedRequest, res: Response) => {
       try {
         res.json(getOperationsSnapshot(req.sessionUser!));
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/store/database/stats',
+    requireWooOperator,
+    (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json(getServerDatabaseStats());
       } catch (err) {
         handleError(res, err);
       }
@@ -1030,6 +1050,24 @@ export function registerApiRoutes(app: Express): void {
       });
       void syncLocalOrderToWooCommerce(order.orderNumber);
       res.status(201).json({ order, overlay: getPublicStoreOverlay() });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  app.get('/api/customer/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const profile = getCustomerProfileOnServer(req.sessionUser!.id);
+      res.json({ profile });
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  app.put('/api/customer/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const profile = saveCustomerProfileOnServer(req.sessionUser!.id, req.body ?? {});
+      res.json({ profile });
     } catch (err) {
       handleError(res, err);
     }

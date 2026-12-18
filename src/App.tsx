@@ -45,6 +45,7 @@ import {
   subscribeToSyncLogs,
   appendSyncLogInFirestore,
   createOrderInFirestore,
+  syncServerCatalogToFirestoreAsAdmin,
 } from './services/firestore';
 import {
   PublicStoreOverlay,
@@ -433,6 +434,20 @@ export default function App() {
       unsubOrders();
     };
   }, [isFirebaseAdmin]);
+
+  // Keep Firestore products synchronized with any server/WooCommerce products when Admin is active
+  const hasSyncedCatalogRef = React.useRef(false);
+  useEffect(() => {
+    if (!isFirebaseAdmin) {
+      hasSyncedCatalogRef.current = false;
+      return;
+    }
+    if (hasSyncedCatalogRef.current || storeOverlay.createdProducts.length === 0) return;
+    hasSyncedCatalogRef.current = true;
+    void syncServerCatalogToFirestoreAsAdmin(storeOverlay.createdProducts).catch(() => {
+      hasSyncedCatalogRef.current = false;
+    });
+  }, [isFirebaseAdmin, storeOverlay.createdProducts]);
 
   // Toast notification helper
   const showToast = (message: string) => {

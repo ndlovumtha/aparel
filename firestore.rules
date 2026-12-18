@@ -193,6 +193,28 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidCustomerProfile(data, expectedUid) {
+      return data.keys().hasAll([
+          'ownerId', 'email', 'firstName', 'lastName', 'phone',
+          'address', 'city', 'country', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'email', 'firstName', 'lastName', 'phone',
+          'clubOrTeam', 'address', 'apartment', 'city', 'country', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == expectedUid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 80
+        && data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 80
+        && data.phone is string && data.phone.size() >= 4 && data.phone.size() <= 32
+        && (!('clubOrTeam' in data) || (data.clubOrTeam is string && data.clubOrTeam.size() <= 120))
+        && data.address is string && data.address.size() >= 2 && data.address.size() <= 200
+        && (!('apartment' in data) || (data.apartment is string && data.apartment.size() <= 100))
+        && data.city is string && data.city.size() >= 1 && data.city.size() <= 80
+        && data.country is string && data.country.size() >= 2 && data.country.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
     function isValidShipmentTracking(data) {
       return data.keys().hasAll([
           'orderNumber', 'ownerId', 'orderRef', 'currentStatus',
@@ -298,6 +320,28 @@ service cloud.firestore {
     match /test/connection {
       allow get: if true;
       allow list, create, update, delete: if false;
+    }
+
+    // Customer Saved Delivery Profiles (Strict owner PII isolation)
+    match /users/{uid}/private/profile {
+      allow get: if isVerified() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidCustomerProfile(incoming(), uid)
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidCustomerProfile(incoming(), uid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email', 'firstName', 'lastName', 'phone', 'clubOrTeam',
+          'address', 'apartment', 'city', 'country', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
     // Storefront Products Catalog (Public read, Admin-only write)

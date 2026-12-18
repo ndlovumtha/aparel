@@ -26,6 +26,7 @@ import {
   CustomerOrderRecord,
   OrderPrivateShippingInfo,
   getOrderShippingDetailsFromFirestore,
+  syncServerCatalogToFirestoreAsAdmin,
 } from '../services/firestore';
 import {
   fetchStaffList,
@@ -45,6 +46,8 @@ import {
   saveWooCommerceCredentialsApi,
   savePaynowCredentialsApi,
   fetchPaynowConfigApi,
+  fetchDatabaseStatsApi,
+  type ServerDatabaseStats,
   type PublicStoreOverlay,
 } from '../services/authApi';
 import {
@@ -95,6 +98,7 @@ import {
   ArrowUpFromLine,
   Copy,
   Link2,
+  Database,
 } from 'lucide-react';
 
 interface AdminPanelModalProps {
@@ -417,6 +421,12 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [paynowIdDraft, setPaynowIdDraft] = useState('');
   const [paynowKeyDraft, setPaynowKeyDraft] = useState('');
 
+  // Database Storage Overview state
+  const [dbStats, setDbStats] = useState<ServerDatabaseStats | null>(null);
+  const [isLoadingDbStats, setIsLoadingDbStats] = useState(false);
+  const [isSyncingFirestoreCatalog, setIsSyncingFirestoreCatalog] = useState(false);
+  const [firestoreSyncNotice, setFirestoreSyncNotice] = useState<string | null>(null);
+
   // Keep draft stock rows synced with live Firestore products
   useEffect(() => {
     setStockDrafts((prev) => {
@@ -560,6 +570,25 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setIsLoadingWoo(false);
     }
   }, [canManageIntegrations, resolveOpsToken]);
+
+  const loadDatabaseStats = useCallback(async () => {
+    const token = await resolveOpsToken();
+    if (!token) return;
+    setIsLoadingDbStats(true);
+    try {
+      const stats = await fetchDatabaseStatsApi(token);
+      setDbStats(stats);
+    } catch {
+      // Ignore if endpoint is temporarily unavailable
+    } finally {
+      setIsLoadingDbStats(false);
+    }
+  }, [resolveOpsToken]);
+
+  useEffect(() => {
+    if (!isOpen || (activeTab !== 'home' && activeTab !== 'integrations')) return;
+    void loadDatabaseStats();
+  }, [isOpen, activeTab, loadDatabaseStats]);
 
   useEffect(() => {
     if (!isOpen || !canManageIntegrations || activeTab !== 'integrations') return;
@@ -1923,6 +1952,120 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       )}
                     </div>
                   </div>
+                </div>
+
+                {/* Relational SQLite & Cloud Firestore Storage Overview */}
+                <div className={`${panelCardClass} p-5 space-y-4`}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-[#27272c] border border-[#38383f] flex items-center justify-center shrink-0">
+                        <Database className="w-4 h-4 text-emerald-400" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-semibold text-white">
+                          Database storage &amp; cloud sync
+                        </h3>
+                        <p className="text-[11px] text-[#9a9aa0]">
+                          {dbStats
+                            ? `${dbStats.engine} · Last write ${new Date(dbStats.lastUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                            : 'Relational SQLite persistence engine + Cloud Firestore'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {isFirebaseAdmin && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setIsSyncingFirestoreCatalog(true);
+                            setFirestoreSyncNotice(null);
+                            try {
+                              const synced = await syncServerCatalogToFirestoreAsAdmin(products);
+                              setFirestoreSyncNotice(
+                                synced > 0
+                                  ? `Synced ${synced} catalog SKUs to Cloud Firestore.`
+                                  : 'Cloud Firestore catalog is already up to date.'
+                              );
+                            } catch (err) {
+                              setFirestoreSyncNotice(
+                                err instanceof Error ? err.message : 'Unable to sync catalog to Firestore.'
+                              );
+                            } finally {
+                              setIsSyncingFirestoreCatalog(false);
+                            }
+                          }}
+                          disabled={isSyncingFirestoreCatalog}
+                          className={secondaryBtnClass}
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${isSyncingFirestoreCatalog ? 'animate-spin' : ''}`}
+                          />
+                          <span>
+                            {isSyncingFirestoreCatalog ? 'Syncing...' : 'Sync catalog to Firestore'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void loadDatabaseStats()}
+                        disabled={isLoadingDbStats}
+                        className={secondaryBtnClass}
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isLoadingDbStats ? 'animate-spin' : ''}`}
+                        />
+                        <span>Refresh</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {firestoreSyncNotice && (
+                    <div className="p-2.5 bg-[#1d281f] border border-emerald-700/40 rounded-lg text-emerald-200 text-xs">
+                      {firestoreSyncNotice}
+                    </div>
+                  )}
+
+                  {dbStats && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                        <span className="text-[11px] text-[#71717a] block">Stored products</span>
+                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                          {dbStats.tableCounts.products}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                        <span className="text-[11px] text-[#71717a] block">Orders</span>
+                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                          {dbStats.tableCounts.orders}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                        <span className="text-[11px] text-[#71717a] block">Saved profiles</span>
+                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                          {dbStats.tableCounts.customerProfiles}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                        <span className="text-[11px] text-[#71717a] block">Accounts</span>
+                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                          {dbStats.tableCounts.users}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                        <span className="text-[11px] text-[#71717a] block">Paynow records</span>
+                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                          {dbStats.tableCounts.paynowTransactions}
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                        <span className="text-[11px] text-[#71717a] block">Audit entries</span>
+                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                          {dbStats.tableCounts.syncLogs}
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

@@ -139,4 +139,21 @@ export const DIRTY_DOZEN_TESTS: RulesTestCase[] = [
     payload: { status: 'Dispatched', trackingNumber: 'SPOOF-123' },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 'DD-15',
+    name: 'Cross-User Private Profile Read',
+    collectionPath: '/users/cust-123/private/profile',
+    operation: 'get',
+    auth: { uid: 'cust-999', email: 'other@example.com', email_verified: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-16',
+    name: 'Identity Spoofing on Private Profile Write',
+    collectionPath: '/users/cust-123/private/profile',
+    operation: 'create',
+    auth: { uid: 'cust-123', email: 'athlete@example.com', email_verified: true },
+    payload: { ownerId: 'cust-999', email: 'athlete@example.com', country: 'Zimbabwe' },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

@@ -9,7 +9,7 @@
 
 2. **PII Isolation**:
    - Customer PII (`email`, `firstName`, `lastName`, `address`, `postalCode`, `phone`) MUST NEVER be stored in `/orders/{orderId}` or `/tracking/{orderNumber}`.
-   - All PII resides exclusively in `/orders/{orderId}/private/shipping`, accessible only to the owning `userId` (verified via parent `/orders/{orderId}`) or an authorized admin.
+   - All PII resides exclusively in `/orders/{orderId}/private/shipping` (accessible only to the owning `userId` via parent `/orders/{orderId}` or an authorized admin) and `/users/{uid}/private/profile` (strictly restricted to `request.auth.uid == uid` with `allow list: if false`).
 
 3. **Atomic Relational Consistency**:
    - An `/orders/{orderId}` document cannot be created without atomically creating `/orders/{orderId}/private/shipping` and `/tracking/{orderNumber}` in the same Firestore `WriteBatch` (enforced via `existsAfter` and `getAfter`).
@@ -41,3 +41,6 @@
 10. **Non-Admin Tracking Status Progression**: Customer `uid-A` attempts `update` on `/tracking/OF-123456` to set `currentStatus: 'Delivered'` -> `PERMISSION_DENIED`.
 11. **Resource Exhaustion / ID Poisoning**: Attacker attempts `create` on `/orders/` with a 500-character invalid ID containing `$$$///` -> `PERMISSION_DENIED`.
 12. **Client Timestamp Forgery**: Authenticated user attempts `create` on `/orders/OF-999114` with a backdated `createdAt` not equal to `request.time` -> `PERMISSION_DENIED`.
+13. **Cross-User Saved Profile Read**: User `uid-B` attempts `get` on `/users/uid-A/private/profile` -> `PERMISSION_DENIED`.
+14. **Identity Spoofing on Saved Profile**: User `uid-A` attempts `create` on `/users/uid-A/private/profile` with `ownerId: 'uid-B'` -> `PERMISSION_DENIED`.
+

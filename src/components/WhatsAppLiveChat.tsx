@@ -18,9 +18,9 @@ interface WhatsAppLiveChatProps {
 }
 
 const DEFAULT_WHATSAPP_DIGITS = String(
-  import.meta.env.VITE_WHATSAPP_NUMBER || '27840466150'
+  import.meta.env.VITE_WHATSAPP_NUMBER || '263777689509'
 )
-  .replace(/[^0-9]/g, '') || '27840466150';
+  .replace(/[^0-9]/g, '') || '263777689509';
 
 const CHAT_TOPICS: string[] = [...STOREFRONT_CATEGORIES, 'Order Support'];
 

@@ -1207,6 +1207,21 @@ export async function createOrderInFirestore(
 
   try {
     await batch.commit();
+    try {
+      await saveCustomerProfileInFirestore(user.uid, {
+        email: String(shippingPayload.email || ''),
+        firstName: String(shippingPayload.firstName || ''),
+        lastName: String(shippingPayload.lastName || ''),
+        phone: String(shippingPayload.phone || ''),
+        clubOrTeam: customer.clubOrTeam,
+        address: String(shippingPayload.address || ''),
+        apartment: customer.apartment,
+        city: String(shippingPayload.city || ''),
+        country: String(shippingPayload.country || 'Zimbabwe'),
+      });
+    } catch {
+      // Non-fatal if profile save skips optional validation
+    }
     if (isAdminUser) {
       await appendSyncLogInFirestore({
         event: 'FIRESTORE_ORDER_CREATED',
@@ -1640,5 +1655,205 @@ export async function getOrderShippingDetailsFromFirestore(
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export interface FirestoreSavedCustomerProfile {
+  email: string;
+  firstName: string;
+  lastName: string;
+  phone: string;
+  clubOrTeam?: string;
+  address: string;
+  apartment?: string;
+  city: string;
+  country: string;
+}
+
+export async function getCustomerProfileFromFirestore(
+  uid: string
+): Promise<FirestoreSavedCustomerProfile | null> {
+  if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) return null;
+  const path = `users/${uid}/private/profile`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'private', 'profile'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      email: String(d.email || ''),
+      firstName: String(d.firstName || ''),
+      lastName: String(d.lastName || ''),
+      phone: String(d.phone || ''),
+      clubOrTeam: d.clubOrTeam ? String(d.clubOrTeam) : undefined,
+      address: String(d.address || ''),
+      apartment: d.apartment ? String(d.apartment) : undefined,
+      city: String(d.city || ''),
+      country: String(d.country || 'Zimbabwe'),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveCustomerProfileInFirestore(
+  uid: string,
+  profile: FirestoreSavedCustomerProfile
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || user.uid !== uid) return;
+
+  const email = clampStr(profile.email || user.email || '', 160);
+  const firstName = clampStr(profile.firstName, 80);
+  const lastName = clampStr(profile.lastName, 80);
+  const phone = clampStr(profile.phone, 32);
+  const address = clampStr(profile.address, 200);
+  const city = clampStr(profile.city, 80);
+  const country = clampStr(profile.country || 'Zimbabwe', 80);
+
+  if (
+    email.length < 3 ||
+    firstName.length < 1 ||
+    lastName.length < 1 ||
+    phone.length < 4 ||
+    address.length < 2 ||
+    city.length < 1 ||
+    country.length < 2
+  ) {
+    return;
+  }
+
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    email,
+    firstName,
+    lastName,
+    phone,
+    address,
+    city,
+    country,
+    updatedAt: serverTimestamp(),
+  };
+  if (profile.clubOrTeam && profile.clubOrTeam.trim()) {
+    payload.clubOrTeam = clampStr(profile.clubOrTeam, 120);
+  }
+  if (profile.apartment && profile.apartment.trim()) {
+    payload.apartment = clampStr(profile.apartment, 100);
+  }
+
+  const path = `users/${uid}/private/profile`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'private', 'profile'), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncServerCatalogToFirestoreAsAdmin(
+  catalogProducts: Product[]
+): Promise<number> {
+  const user = auth.currentUser;
+  if (!user || !(await checkIsUserAdmin(user))) return 0;
+
+  try {
+    const prodSnap = await getDocs(collection(db, 'products'));
+    const existingIds = new Set(prodSnap.docs.map((d) => d.id));
+    const missing = catalogProducts.filter((p) => {
+      const safeId = toSafeId(p.id);
+      return !existingIds.has(safeId);
+    });
+
+    if (missing.length === 0) return 0;
+
+    let syncedCount = 0;
+    const batch = writeBatch(db);
+    for (const p of missing.slice(0, 450)) {
+      const safeId = toSafeId(p.id);
+      const cleanSizes = sanitizeSizes(p.sizes);
+      const stockMap = sanitizeStockBySize(cleanSizes, p.stockBySize, p.inventoryQuantity);
+      const totalQty = getTotalFromStockMap(cleanSizes, stockMap);
+      const floor = Math.max(0, Math.min(100000, getProductFloor(p)));
+      const ceiling = Math.max(Math.max(1, floor), Math.min(1000000, getProductCeiling(p)));
+      const titleRaw = clampStr(p.title, 120, 'Offside Item');
+      const title = titleRaw.length >= 2 ? titleRaw : `${titleRaw} Kit`;
+      const taglineRaw = clampStr(p.tagline, 160, 'Official Apparel');
+      const tagline = taglineRaw.length >= 2 ? taglineRaw : `${taglineRaw} Apparel`;
+      const descRaw = clampStr(p.description, 2000, 'Official Offside Apparell merchandise.');
+      const description = descRaw.length >= 5 ? descRaw : `${descRaw} Official apparel.`;
+      const handleCandidate = toHandle(p.handle || title);
+      const handle = handleCandidate.length >= 2 ? handleCandidate : `sku-${handleCandidate}`;
+      const discipline =
+        p.discipline === 'Track & Field' ||
+        p.discipline === 'Pitch & Field' ||
+        p.discipline === 'Endurance' ||
+        p.discipline === 'Recovery' ||
+        p.discipline === 'All'
+          ? p.discipline
+          : 'All';
+      const currency: 'USD' | 'EUR' | 'GBP' =
+        p.currency === 'EUR' || p.currency === 'GBP' ? p.currency : 'USD';
+      const cleanCategory = sanitizeCategory(p.category);
+      const cleanSizingType = sanitizeSizingType(p.sizingType, cleanSizes, cleanCategory);
+
+      const payload: Record<string, unknown> = {
+        skuCode: clampStr(p.skuCode || safeId, 128, safeId),
+        title,
+        handle,
+        tagline,
+        description,
+        price: Math.max(1, Math.min(100000, Number(p.price) || 1)),
+        currency,
+        category: cleanCategory,
+        sizingType: cleanSizingType,
+        discipline,
+        image: clampStr(
+          p.image,
+          500,
+          '/src/assets/images/product_stealth_jersey_1793037645515.jpg'
+        ),
+        sizes: cleanSizes,
+        colors: sanitizeColors(p.colors),
+        inStock: totalQty > 0,
+        inventoryQuantity: totalQty,
+        stockBySize: stockMap,
+        stockFloor: floor,
+        stockCeiling: ceiling,
+        weightGsm: Math.max(10, Math.min(2000, Number(p.weightGsm) || 140)),
+        fabricSpecs: {
+          composition: clampStr(p.fabricSpecs?.composition, 240, 'Performance Knit'),
+          treatment: clampStr(p.fabricSpecs?.treatment, 240, 'Moisture-Wicking'),
+          seamType: clampStr(p.fabricSpecs?.seamType, 240, 'Reinforced Seam'),
+          breathabilityRating: clampStr(
+            p.fabricSpecs?.breathabilityRating,
+            160,
+            'High Permeability'
+          ),
+        },
+        athleteFitNotes: clampStr(p.athleteFitNotes, 600, 'Standard tailored fit.'),
+        featured: Boolean(p.featured),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (typeof p.compareAtPrice === 'number' && p.compareAtPrice >= 0) {
+        payload.compareAtPrice = Math.min(100000, p.compareAtPrice);
+      }
+      if (p.detailImage) {
+        payload.detailImage = clampStr(p.detailImage, 500);
+      }
+
+      batch.set(doc(db, 'products', safeId), payload);
+      syncedCount += 1;
+    }
+
+    if (syncedCount > 0) {
+      await batch.commit();
+      await appendSyncLogInFirestore({
+        event: 'FIRESTORE_CATALOG_SYNCED',
+        details: `Synchronized ${syncedCount} server/WooCommerce SKUs into Cloud Firestore.`,
+        status: 'success',
+      });
+    }
+    return syncedCount;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'products');
   }
 }

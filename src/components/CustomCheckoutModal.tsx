@@ -14,10 +14,12 @@ import {
 } from '../types/store';
 import { calculateOrderTotals, DEFAULT_COMMERCE_CONFIG } from '../services/ecommerce';
 import {
+  fetchCustomerProfileOnServerApi,
   fetchPaynowConfigApi,
   initiatePaynowPaymentApi,
   pollPaynowStatusApi,
 } from '../services/authApi';
+import { getCustomerProfileFromFirestore } from '../services/firestore';
 import { WORLD_COUNTRIES } from '../data/countries';
 import {
   X,
@@ -113,10 +115,15 @@ export const CustomCheckoutModal: React.FC<CustomCheckoutModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      let cancelled = false;
       setCheckoutError(null);
       fetchPaynowConfigApi()
-        .then((cfg) => setPaynowConfigured(Boolean(cfg.configured)))
-        .catch(() => setPaynowConfigured(false));
+        .then((cfg) => {
+          if (!cancelled) setPaynowConfigured(Boolean(cfg.configured));
+        })
+        .catch(() => {
+          if (!cancelled) setPaynowConfigured(false);
+        });
       const emailToUse = currentUser?.email || sessionAccount?.email || '';
       const fullNameToUse = currentUser?.displayName || sessionAccount?.fullName || '';
       if (emailToUse || fullNameToUse) {
@@ -130,12 +137,54 @@ export const CustomCheckoutModal: React.FC<CustomCheckoutModalProps> = ({
           discountPercentage,
         }));
       }
+
+      if (sessionAccount && authToken) {
+        fetchCustomerProfileOnServerApi(authToken)
+          .then(({ profile }) => {
+            if (cancelled || !profile) return;
+            setFormData((prev) => ({
+              ...prev,
+              email: prev.email || profile.email || '',
+              firstName: prev.firstName || profile.firstName || '',
+              lastName: prev.lastName || profile.lastName || '',
+              phone: prev.phone || profile.phone || '',
+              clubOrTeam: prev.clubOrTeam || profile.clubOrTeam || '',
+              address: prev.address || profile.address || '',
+              apartment: prev.apartment || profile.apartment || '',
+              city: prev.city || profile.city || '',
+              country: profile.country || prev.country || 'Zimbabwe',
+            }));
+          })
+          .catch(() => {});
+      } else if (currentUser?.emailVerified) {
+        getCustomerProfileFromFirestore(currentUser.uid)
+          .then((profile) => {
+            if (cancelled || !profile) return;
+            setFormData((prev) => ({
+              ...prev,
+              email: prev.email || profile.email || '',
+              firstName: prev.firstName || profile.firstName || '',
+              lastName: prev.lastName || profile.lastName || '',
+              phone: prev.phone || profile.phone || '',
+              clubOrTeam: prev.clubOrTeam || profile.clubOrTeam || '',
+              address: prev.address || profile.address || '',
+              apartment: prev.apartment || profile.apartment || '',
+              city: prev.city || profile.city || '',
+              country: profile.country || prev.country || 'Zimbabwe',
+            }));
+          })
+          .catch(() => {});
+      }
+
+      return () => {
+        cancelled = true;
+      };
     } else {
       setPaynowSession(null);
       setPaynowStatus(null);
       finalizingPaynowRef.current = false;
     }
-  }, [isOpen, currentUser, sessionAccount, discountCode, discountPercentage]);
+  }, [isOpen, currentUser, sessionAccount, authToken, discountCode, discountPercentage]);
 
   const resolveCallerToken = useCallback(async (): Promise<string | null> => {
     if (authToken) return authToken;
