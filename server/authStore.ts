@@ -13,21 +13,23 @@ import {
   type GarmentSize,
   type OrderPrivateShippingInfo,
   type OrderStatus,
+  type PaynowPaymentMode,
   type Product,
   type ProductCategory,
   type RightsProfileDefinition,
   type SessionAccount,
   type ShipmentStatus,
   type ShipmentTrackingRecord,
-  type ShopifyConfig,
   type SizingType,
   type StaffMemberSummary,
   type StaffPermission,
   type StockAlarm,
   type StockAlarmType,
+  type StoreCommerceConfig,
   type SyncLogEntry,
   type TrackingCheckpoint,
 } from '../src/types/store.ts';
+import { INITIAL_PRODUCTS } from '../src/data/products.ts';
 
 export interface StoredUserRecord {
   id: string;
@@ -74,6 +76,35 @@ export interface PersistedOrderEntry {
   tracking: ShipmentTrackingRecord;
 }
 
+export interface PaynowTransactionRecord {
+  reference: string;
+  userId: string;
+  email: string;
+  mode: PaynowPaymentMode;
+  phone?: string;
+  amount: number;
+  currency: string;
+  pollUrl: string;
+  redirectUrl?: string;
+  instructions?: string;
+  status: string;
+  paid: boolean;
+  paynowReference?: string;
+  consumed: boolean;
+  orderNumber?: string;
+  createdAtMillis: number;
+  updatedAtMillis: number;
+}
+
+export interface WooSyncState {
+  autoSyncOrders: boolean;
+  lastSyncAt: string | null;
+  lastSyncDirection: 'pull_products' | 'push_products' | 'pull_orders' | 'webhook' | null;
+  lastError: string | null;
+  productLinks: Record<string, number>;
+  orderLinks: Record<string, number>;
+}
+
 interface StoreData {
   superuser: StoredSuperuserRecord | null;
   users: StoredUserRecord[];
@@ -83,8 +114,10 @@ interface StoreData {
   deletedProductIds: string[];
   stockAlarms: StockAlarm[];
   orders: PersistedOrderEntry[];
-  shopifyConfig: ShopifyConfig;
+  commerceConfig: StoreCommerceConfig;
   syncLogs: SyncLogEntry[];
+  paynowTransactions: PaynowTransactionRecord[];
+  wooSync: WooSyncState;
 }
 
 export interface VerifiedTokenPayload {
@@ -113,16 +146,29 @@ function ensureConfinedPath(targetPath: string): string {
   return resolved;
 }
 
-function getDefaultShopifyConfig(): ShopifyConfig {
+function getDefaultCommerceConfig(): StoreCommerceConfig {
   return {
-    storeDomain: 'offside-apparel.myshopify.com',
-    storefrontAccessToken: 'shpat_08f9a91c7849e7019d5b0012b',
-    apiVersion: '2024-01',
+    storeName: 'Offside Apparell',
+    currency: 'USD',
+    taxRatePercent: 8,
+    expressShippingFee: 24,
+    standardShippingFee: 12,
+    freeShippingThreshold: 150,
+    autoDeductStock: true,
     syncStatus: 'synced',
-    lastSyncedAt: new Date().toISOString(),
-    mode: 'synced-cache',
-    autoSync: true,
+    lastAuditAt: new Date().toISOString(),
     itemsCount: 6,
+  };
+}
+
+function getDefaultWooSyncState(): WooSyncState {
+  return {
+    autoSyncOrders: true,
+    lastSyncAt: null,
+    lastSyncDirection: null,
+    lastError: null,
+    productLinks: {},
+    orderLinks: {},
   };
 }
 
@@ -136,8 +182,10 @@ function createInitialStore(): StoreData {
     deletedProductIds: [],
     stockAlarms: [],
     orders: [],
-    shopifyConfig: getDefaultShopifyConfig(),
+    commerceConfig: getDefaultCommerceConfig(),
     syncLogs: [],
+    paynowTransactions: [],
+    wooSync: getDefaultWooSyncState(),
   };
 }
 
@@ -149,22 +197,80 @@ function readStore(): StoreData {
   try {
     const raw = fs.readFileSync(target, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreData>;
+    const normalizedProducts: Product[] = Array.isArray(parsed.createdProducts)
+      ? parsed.createdProducts.map((p) => {
+          const record = p as Product & { shopifyId?: string };
+          const { shopifyId: _legacy, ...rest } = record;
+          return {
+            ...rest,
+            skuCode: record.skuCode || `OFF-SKU-${record.id.slice(-5).toUpperCase()}`,
+          };
+        })
+      : [];
+    const normalizedOrders: PersistedOrderEntry[] = Array.isArray(parsed.orders)
+      ? parsed.orders.map((entry) => {
+          const ord = entry.order as CustomerOrderRecord & { shopifyOrderRef?: string };
+          const trk = entry.tracking as ShipmentTrackingRecord & { shopifyOrderRef?: string };
+          const legacyRef = ord.shopifyOrderRef || trk.shopifyOrderRef || `OF-REF-${ord.orderNumber}`;
+          const { shopifyOrderRef: _oLeg, ...restOrd } = ord;
+          const { shopifyOrderRef: _tLeg, ...restTrk } = trk;
+          const rawPay = String(restOrd.paymentMethod || 'card');
+          const paymentMethod: CustomerOrderRecord['paymentMethod'] =
+            rawPay === 'paynow'
+              ? 'paynow'
+              : rawPay === 'apple_pay'
+              ? 'apple_pay'
+              : rawPay === 'offside_vault' || rawPay === 'shopify_pay'
+              ? 'offside_vault'
+              : 'card';
+          return {
+            ...entry,
+            order: {
+              ...restOrd,
+              orderRef: restOrd.orderRef || legacyRef,
+              paymentMethod,
+            },
+            tracking: {
+              ...restTrk,
+              orderRef: restTrk.orderRef || legacyRef,
+            },
+          };
+        })
+      : [];
     return {
       superuser: parsed.superuser ?? null,
       users: Array.isArray(parsed.users) ? parsed.users : [],
       customRightsProfiles: Array.isArray(parsed.customRightsProfiles)
         ? parsed.customRightsProfiles
         : [],
-      createdProducts: Array.isArray(parsed.createdProducts) ? parsed.createdProducts : [],
+      createdProducts: normalizedProducts,
       productPatches:
         parsed.productPatches && typeof parsed.productPatches === 'object'
           ? parsed.productPatches
           : {},
       deletedProductIds: Array.isArray(parsed.deletedProductIds) ? parsed.deletedProductIds : [],
       stockAlarms: Array.isArray(parsed.stockAlarms) ? parsed.stockAlarms : [],
-      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-      shopifyConfig: parsed.shopifyConfig ?? getDefaultShopifyConfig(),
+      orders: normalizedOrders,
+      commerceConfig: parsed.commerceConfig
+        ? { ...getDefaultCommerceConfig(), ...parsed.commerceConfig }
+        : getDefaultCommerceConfig(),
       syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs : [],
+      paynowTransactions: Array.isArray(parsed.paynowTransactions) ? parsed.paynowTransactions : [],
+      wooSync:
+        parsed.wooSync && typeof parsed.wooSync === 'object'
+          ? {
+              ...getDefaultWooSyncState(),
+              ...parsed.wooSync,
+              productLinks:
+                parsed.wooSync.productLinks && typeof parsed.wooSync.productLinks === 'object'
+                  ? parsed.wooSync.productLinks
+                  : {},
+              orderLinks:
+                parsed.wooSync.orderLinks && typeof parsed.wooSync.orderLinks === 'object'
+                  ? parsed.wooSync.orderLinks
+                  : {},
+            }
+          : getDefaultWooSyncState(),
     };
   } catch {
     return createInitialStore();
@@ -864,23 +970,106 @@ function maybeEmitStockAlarm(
   }
 }
 
+export function isBlockedPrivateHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost')
+  ) {
+    return true;
+  }
+
+  // Block private IPv4 ranges & cloud metadata IP
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseValidatedWooBaseUrl(
+  rawUrl: string
+): { apiBase: string; host: string } | null {
+  let cleaned = rawUrl.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!cleaned) return null;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname || isBlockedPrivateHost(parsed.hostname)) {
+      return null;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return {
+      apiBase: `${parsed.origin}${cleanPath}`,
+      host: parsed.host,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function getPublicStoreOverlay(): {
   createdProducts: Product[];
   productPatches: Record<string, ProductVariantPatch>;
   deletedProductIds: string[];
+  commerceConfig: StoreCommerceConfig;
+  wooLinkedProductIds: string[];
+  wooConfigured: boolean;
+  wooStoreHost: string | null;
+  wooLastSyncAt: string | null;
 } {
   const store = readStore();
+  const rawWooUrl = (process.env.WOOCOMMERCE_STORE_URL || '').trim();
+  const hasWooCreds = Boolean(
+    rawWooUrl &&
+      (process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim() &&
+      (process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim()
+  );
+  const parsedWoo = rawWooUrl ? parseValidatedWooBaseUrl(rawWooUrl) : null;
+  const wooStoreHost = parsedWoo?.host ?? null;
+  const linkedSet = new Set<string>(Object.keys(store.wooSync.productLinks || {}));
+  for (const prod of store.createdProducts) {
+    if (prod.id.startsWith('offside-woo-')) {
+      linkedSet.add(prod.id);
+    }
+  }
   return {
     createdProducts: store.createdProducts,
     productPatches: store.productPatches,
     deletedProductIds: store.deletedProductIds,
+    commerceConfig: store.commerceConfig,
+    wooLinkedProductIds: Array.from(linkedSet),
+    wooConfigured: Boolean(hasWooCreds && wooStoreHost),
+    wooStoreHost,
+    wooLastSyncAt: store.wooSync.lastSyncAt,
   };
 }
 
 export function getOperationsSnapshot(requester: SessionAccount): {
   orders: CustomerOrderRecord[];
   stockAlarms: StockAlarm[];
-  shopifyConfig: ShopifyConfig | null;
+  commerceConfig: StoreCommerceConfig | null;
   syncLogs: SyncLogEntry[];
 } {
   const store = readStore();
@@ -900,7 +1089,7 @@ export function getOperationsSnapshot(requester: SessionAccount): {
     stockAlarms: canAlarms
       ? store.stockAlarms.sort((a, b) => b.createdAtMillis - a.createdAtMillis)
       : [],
-    shopifyConfig: canIntegrations ? store.shopifyConfig : null,
+    commerceConfig: canIntegrations ? store.commerceConfig : null,
     syncLogs: canIntegrations ? store.syncLogs : [],
   };
 }
@@ -921,11 +1110,11 @@ function cleanSizesList(raw: unknown): GarmentSize[] {
   const cleaned = raw
     .map((s) => String(s ?? '').trim().slice(0, 20))
     .filter((s) => s.length >= 1);
-  return cleaned.length > 0 ? Array.from(new Set(cleaned)).slice(0, 10) : ['M'];
+  return cleaned.length > 0 ? Array.from(new Set(cleaned)).slice(0, 16) : ['M'];
 }
 
 export function createProductOnServer(
-  input: Omit<Product, 'id' | 'shopifyId' | 'handle'>,
+  input: Omit<Product, 'id' | 'skuCode' | 'handle'>,
   actor: SessionAccount
 ): Product {
   const category = cleanCategory(input.category);
@@ -955,7 +1144,7 @@ export function createProductOnServer(
     category,
     sizingType,
     id: `offside-srv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    shopifyId: `gid://shopify/Product/${Math.floor(8490000000000 + Math.random() * 9000000000)}`,
+    skuCode: `OFF-SKU-${Math.floor(10000 + Math.random() * 90000)}`,
     handle: handleBase || 'offside-item',
     sizes,
     colors:
@@ -1136,16 +1325,110 @@ export function deleteAlarmOnServer(alarmId: string): void {
   writeStore(store);
 }
 
-export function saveShopifyConfigOnServer(cfg: ShopifyConfig, actor: SessionAccount): void {
+export function getStoredCommerceConfig(): StoreCommerceConfig {
   const store = readStore();
-  store.shopifyConfig = cfg;
+  return store.commerceConfig;
+}
+
+export function saveCommerceConfigOnServer(
+  cfg: Partial<StoreCommerceConfig>,
+  actor: SessionAccount
+): StoreCommerceConfig {
+  const store = readStore();
+  const cur = store.commerceConfig;
+  const currency: StoreCommerceConfig['currency'] =
+    cfg.currency === 'EUR' || cfg.currency === 'GBP' ? cfg.currency : 'USD';
+
+  const updated: StoreCommerceConfig = {
+    storeName: String(cfg.storeName ?? cur.storeName).trim().slice(0, 120) || 'Offside Apparell',
+    currency,
+    taxRatePercent: Math.max(0, Math.min(30, Number(cfg.taxRatePercent ?? cur.taxRatePercent))),
+    expressShippingFee: Math.max(
+      0,
+      Math.min(500, Math.round(Number(cfg.expressShippingFee ?? cur.expressShippingFee)))
+    ),
+    standardShippingFee: Math.max(
+      0,
+      Math.min(500, Math.round(Number(cfg.standardShippingFee ?? cur.standardShippingFee)))
+    ),
+    freeShippingThreshold: Math.max(
+      0,
+      Math.min(5000, Math.round(Number(cfg.freeShippingThreshold ?? cur.freeShippingThreshold)))
+    ),
+    autoDeductStock:
+      typeof cfg.autoDeductStock === 'boolean' ? cfg.autoDeductStock : cur.autoDeductStock,
+    syncStatus: 'synced',
+    lastAuditAt: cfg.lastAuditAt ?? cur.lastAuditAt ?? new Date().toISOString(),
+    itemsCount: Math.max(0, Math.floor(Number(cfg.itemsCount ?? cur.itemsCount))),
+  };
+
+  store.commerceConfig = updated;
   appendLogInternal(
     store,
-    'INTEGRATION_CONFIG_SAVED',
-    `@${actor.username} updated storefront integration endpoint (${cfg.storeDomain}).`,
+    'COMMERCE_SETTINGS_SAVED',
+    `@${actor.username} updated store pricing (${updated.storeName} · Tax ${updated.taxRatePercent}% · Express $${updated.expressShippingFee} · Free Std >= $${updated.freeShippingThreshold}).`,
     'info'
   );
   writeStore(store);
+  return updated;
+}
+
+export function runCommerceAuditOnServer(
+  currentProducts: Product[],
+  actor: SessionAccount
+): {
+  auditedCount: number;
+  alertsTriggered: number;
+  message: string;
+  commerceConfig: StoreCommerceConfig;
+} {
+  const store = readStore();
+  let auditedCount = 0;
+  let alertsTriggered = 0;
+
+  for (const p of currentProducts) {
+    if (!p || !p.id) continue;
+    auditedCount += 1;
+    const sizes = p.sizes && p.sizes.length > 0 ? p.sizes : ['M'];
+    const stockMap = p.stockBySize || {};
+    const totalQty =
+      Object.keys(stockMap).length > 0
+        ? sizes.reduce((sum, sz) => sum + Math.max(0, Math.floor(Number(stockMap[sz] ?? 0))), 0)
+        : Math.max(0, Math.floor(Number(p.inventoryQuantity ?? 0)));
+    const floor = Math.max(0, Math.floor(Number(p.stockFloor ?? 10)));
+    const ceiling = Math.max(Math.max(1, floor), Math.floor(Number(p.stockCeiling ?? 80)));
+
+    if (totalQty === 0 || totalQty <= floor || totalQty >= ceiling) {
+      maybeEmitStockAlarm(store, {
+        productId: p.id,
+        productTitle: p.title,
+        totalQty,
+        floor,
+        ceiling,
+        recipientEmail: actor.email || store.superuser?.email || 'ops@offsideapparel.internal',
+      });
+      alertsTriggered += 1;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  store.commerceConfig = {
+    ...store.commerceConfig,
+    syncStatus: 'synced',
+    lastAuditAt: nowIso,
+    itemsCount: auditedCount || store.commerceConfig.itemsCount,
+  };
+
+  const message = `Audited ${auditedCount} internal catalog SKUs (${alertsTriggered} threshold alerts flagged). Storefront ledger synchronized.`;
+  appendLogInternal(store, 'INTERNAL_COMMERCE_AUDIT', `@${actor.username}: ${message}`, 'success');
+  writeStore(store);
+
+  return {
+    auditedCount,
+    alertsTriggered,
+    message,
+    commerceConfig: store.commerceConfig,
+  };
 }
 
 export function appendSyncLogOnServer(
@@ -1156,6 +1439,159 @@ export function appendSyncLogOnServer(
   const store = readStore();
   appendLogInternal(store, event, details, status);
   writeStore(store);
+}
+
+const KNOWN_PROMO_DISCOUNTS: Record<string, number> = {
+  OLYMPIC20: 20,
+  SQUADPRO: 25,
+  STORMREADY: 15,
+  FASTTRACK: 15,
+  PRO15: 15,
+  OLYMPIC: 15,
+  ATHLETE2026: 15,
+  PROATHLETE15: 15,
+};
+
+export function resolveAuthoritativeDiscountPercent(
+  discountCode: string | undefined,
+  fallbackPercent = 0
+): number {
+  const cleanCode = String(discountCode || '').trim().toUpperCase();
+  if (cleanCode && cleanCode in KNOWN_PROMO_DISCOUNTS) {
+    return KNOWN_PROMO_DISCOUNTS[cleanCode];
+  }
+  if (!cleanCode) return 0;
+  return Math.max(0, Math.min(90, Number(fallbackPercent) || 0));
+}
+
+export function computeServerOrderTotals(params: {
+  items: CartItem[];
+  shippingMethod: 'express' | 'standard';
+  discountCode?: string;
+  discountPercentage?: number;
+  currentProducts?: Product[];
+}): {
+  resolvedItems: {
+    productId: string;
+    title: string;
+    price: number;
+    size: string;
+    color: string;
+    quantity: number;
+  }[];
+  subtotal: number;
+  discountPercentage: number;
+  discountAmount: number;
+  shippingAmount: number;
+  taxAmount: number;
+  total: number;
+  currency: StoreCommerceConfig['currency'];
+} {
+  const store = readStore();
+  const cfg = store.commerceConfig;
+
+  const catalogMap = new Map<string, { title: string; price: number }>();
+  for (const base of INITIAL_PRODUCTS) {
+    const patch = store.productPatches[base.id];
+    catalogMap.set(base.id, {
+      title: base.title,
+      price: typeof patch?.price === 'number' ? patch.price : base.price,
+    });
+  }
+  for (const created of store.createdProducts) {
+    catalogMap.set(created.id, { title: created.title, price: created.price });
+  }
+  if (Array.isArray(params.currentProducts)) {
+    for (const p of params.currentProducts) {
+      if (p && p.id && !catalogMap.has(p.id) && Number(p.price) > 0 && Number(p.price) <= 100000) {
+        catalogMap.set(p.id, { title: String(p.title || 'Garment'), price: Number(p.price) });
+      }
+    }
+  }
+
+  const resolvedItems = params.items.slice(0, 25).map((it) => {
+    const productId = String(it.productId || '').slice(0, 128);
+    const catalogEntry = catalogMap.get(productId);
+    const unitPrice = catalogEntry
+      ? catalogEntry.price
+      : Math.max(1, Math.min(100000, Number(it.price) || 0));
+    const title = catalogEntry
+      ? catalogEntry.title.slice(0, 120)
+      : String(it.title || 'Garment').slice(0, 120);
+    return {
+      productId,
+      title,
+      price: unitPrice,
+      size: String(it.size || 'M').slice(0, 20),
+      color: String(it.color || '').slice(0, 60),
+      quantity: Math.max(1, Math.min(100, Math.floor(Number(it.quantity) || 1))),
+    };
+  });
+
+  const rawSubtotal = resolvedItems.reduce((acc, item) => acc + item.price * item.quantity, 0);
+  const subtotal = Math.round(rawSubtotal * 100) / 100;
+  const effectiveDiscount = resolveAuthoritativeDiscountPercent(
+    params.discountCode,
+    params.discountPercentage
+  );
+  const discountAmount = Math.round(subtotal * (effectiveDiscount / 100) * 100) / 100;
+  const shippingAmount =
+    params.shippingMethod === 'express'
+      ? Math.round(cfg.expressShippingFee * 100) / 100
+      : subtotal >= cfg.freeShippingThreshold
+      ? 0
+      : Math.round(cfg.standardShippingFee * 100) / 100;
+  const taxableAmount = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+  const taxAmount = Math.round(
+    taxableAmount * (Math.max(0, Math.min(30, cfg.taxRatePercent)) / 100) * 100
+  ) / 100;
+  const total = Math.round((taxableAmount + shippingAmount + taxAmount) * 100) / 100;
+
+  return {
+    resolvedItems,
+    subtotal,
+    discountPercentage: effectiveDiscount,
+    discountAmount,
+    shippingAmount,
+    taxAmount,
+    total,
+    currency: cfg.currency,
+  };
+}
+
+export function savePaynowTransactionOnServer(tx: PaynowTransactionRecord): PaynowTransactionRecord {
+  const store = readStore();
+  store.paynowTransactions = [
+    tx,
+    ...store.paynowTransactions.filter((item) => item.reference !== tx.reference),
+  ].slice(0, 200);
+  writeStore(store);
+  return tx;
+}
+
+export function getPaynowTransactionByReference(reference: string): PaynowTransactionRecord | null {
+  const cleanRef = String(reference || '').trim();
+  if (!cleanRef) return null;
+  const store = readStore();
+  return store.paynowTransactions.find((tx) => tx.reference === cleanRef) || null;
+}
+
+export function updatePaynowTransactionOnServer(
+  reference: string,
+  updates: Partial<PaynowTransactionRecord>
+): PaynowTransactionRecord | null {
+  const cleanRef = String(reference || '').trim();
+  if (!cleanRef) return null;
+  const store = readStore();
+  const idx = store.paynowTransactions.findIndex((tx) => tx.reference === cleanRef);
+  if (idx === -1) return null;
+  store.paynowTransactions[idx] = {
+    ...store.paynowTransactions[idx],
+    ...updates,
+    updatedAtMillis: Date.now(),
+  };
+  writeStore(store);
+  return store.paynowTransactions[idx];
 }
 
 export function createOrderOnServer(params: {
@@ -1170,15 +1606,52 @@ export function createOrderOnServer(params: {
     throw new HttpError(400, 'Cart items are required to place an order.');
   }
 
-  const subtotal = items.reduce((acc, item) => acc + Number(item.price) * Math.max(1, Number(item.quantity)), 0);
-  const discountAmount = Math.round(subtotal * (Math.max(0, Math.min(90, discountPercentage)) / 100));
-  const shippingAmount = customer.shippingMethod === 'express' ? 24 : subtotal >= 150 ? 0 : 12;
-  const taxableAmount = Math.max(0, subtotal - discountAmount);
-  const taxAmount = Math.round(taxableAmount * 0.08);
-  const total = taxableAmount + shippingAmount + taxAmount;
+  const store = readStore();
+  const cfg = store.commerceConfig;
+  const computed = computeServerOrderTotals({
+    items,
+    shippingMethod: customer.shippingMethod === 'standard' ? 'standard' : 'express',
+    discountCode: customer.discountCode,
+    discountPercentage,
+    currentProducts,
+  });
+  const { resolvedItems, subtotal, discountAmount, shippingAmount, taxAmount, total } = computed;
+  const cleanItems = resolvedItems;
 
   const orderNum = `OF-${Math.floor(100000 + Math.random() * 900000)}`;
-  const shopifyRef = `gid://shopify/Order/${Math.floor(5800000000 + Math.random() * 900000000)}`;
+  let orderRef = `OF-REF-${Math.floor(5800000000 + Math.random() * 900000000)}`;
+
+  if (customer.paymentMethod === 'paynow') {
+    const paynowRef = String(customer.paynowReference || '').trim();
+    if (!paynowRef) {
+      throw new HttpError(400, 'Verified Paynow payment reference is required.');
+    }
+    const txIdx = store.paynowTransactions.findIndex((tx) => tx.reference === paynowRef);
+    if (txIdx === -1) {
+      throw new HttpError(404, 'Paynow transaction record was not found.');
+    }
+    const tx = store.paynowTransactions[txIdx];
+    if (tx.userId !== user.id) {
+      throw new HttpError(403, 'Paynow transaction does not belong to this account.');
+    }
+    if (!tx.paid) {
+      throw new HttpError(402, 'Paynow payment has not been confirmed as paid yet.');
+    }
+    if (tx.consumed) {
+      throw new HttpError(409, 'This Paynow payment has already been applied to an order.');
+    }
+    if (Math.abs(tx.amount - total) > 0.5) {
+      throw new HttpError(400, 'Order total does not match the authorized Paynow payment amount.');
+    }
+    store.paynowTransactions[txIdx] = {
+      ...tx,
+      consumed: true,
+      orderNumber: orderNum,
+      updatedAtMillis: Date.now(),
+    };
+    orderRef = tx.paynowReference ? `PN-${tx.paynowReference}` : tx.reference;
+  }
+
   const isExpress = customer.shippingMethod === 'express';
 
   const deliveryDate = new Date();
@@ -1194,95 +1667,88 @@ export function createOrderOnServer(params: {
     day: 'numeric',
   });
 
-  const store = readStore();
+  const shouldDeduct = Boolean(cfg.autoDeductStock);
+  if (shouldDeduct) {
+    const prodMap = new Map<string, Product>();
+    for (const p of currentProducts) prodMap.set(p.id, p);
 
-  const cleanItems = items.slice(0, 25).map((it) => ({
-    productId: String(it.productId || '').slice(0, 128),
-    title: String(it.title || 'Garment').slice(0, 120),
-    price: Number(it.price) || 0,
-    size: String(it.size || 'M').slice(0, 16),
-    color: String(it.color || '').slice(0, 60),
-    quantity: Math.max(1, Math.floor(Number(it.quantity) || 1)),
-  }));
+    for (const item of cleanItems) {
+      const prod = prodMap.get(item.productId);
+      if (!prod) continue;
 
-  // Deduct per-size inventory on the server catalog overlay automatically
-  const prodMap = new Map<string, Product>();
-  for (const p of currentProducts) prodMap.set(p.id, p);
-
-  for (const item of cleanItems) {
-    const prod = prodMap.get(item.productId);
-    if (!prod) continue;
-
-    const sizes = prod.sizes.length > 0 ? prod.sizes : (['M'] as GarmentSize[]);
-    const nextStockMap: Partial<Record<GarmentSize, number>> = { ...(prod.stockBySize || {}) };
-    if (Object.keys(nextStockMap).length === 0) {
-      const base = Math.floor(prod.inventoryQuantity / sizes.length);
-      let rem = prod.inventoryQuantity % sizes.length;
-      for (const sz of sizes) {
-        nextStockMap[sz] = base + (rem > 0 ? 1 : 0);
-        if (rem > 0) rem -= 1;
+      const sizes = prod.sizes.length > 0 ? prod.sizes : (['M'] as GarmentSize[]);
+      const nextStockMap: Partial<Record<GarmentSize, number>> = { ...(prod.stockBySize || {}) };
+      if (Object.keys(nextStockMap).length === 0) {
+        const base = Math.floor(prod.inventoryQuantity / sizes.length);
+        let rem = prod.inventoryQuantity % sizes.length;
+        for (const sz of sizes) {
+          nextStockMap[sz] = base + (rem > 0 ? 1 : 0);
+          if (rem > 0) rem -= 1;
+        }
       }
-    }
-    const sz = String(item.size || '').trim();
-    if (sz && (sizes.includes(sz) || sz in nextStockMap)) {
-      nextStockMap[sz] = Math.max(0, (nextStockMap[sz] ?? 0) - item.quantity);
-    }
-    const nextTotal = sizes.reduce((sum, s) => sum + (nextStockMap[s] ?? 0), 0);
-    const floor = prod.stockFloor ?? 10;
-    const ceiling = prod.stockCeiling ?? 80;
+      const sz = String(item.size || '').trim();
+      if (sz && (sizes.includes(sz) || sz in nextStockMap)) {
+        nextStockMap[sz] = Math.max(0, (nextStockMap[sz] ?? 0) - item.quantity);
+      }
+      const nextTotal = sizes.reduce((sum, s) => sum + (nextStockMap[s] ?? 0), 0);
+      const floor = prod.stockFloor ?? 10;
+      const ceiling = prod.stockCeiling ?? 80;
 
-    const createdIdx = store.createdProducts.findIndex((p) => p.id === prod.id);
-    if (createdIdx > -1) {
-      store.createdProducts[createdIdx] = {
-        ...store.createdProducts[createdIdx],
+      const createdIdx = store.createdProducts.findIndex((p) => p.id === prod.id);
+      if (createdIdx > -1) {
+        store.createdProducts[createdIdx] = {
+          ...store.createdProducts[createdIdx],
+          stockBySize: nextStockMap,
+          inventoryQuantity: nextTotal,
+          inStock: nextTotal > 0,
+        };
+      } else {
+        store.productPatches[prod.id] = {
+          ...store.productPatches[prod.id],
+          sizes,
+          stockBySize: nextStockMap,
+          stockFloor: floor,
+          stockCeiling: ceiling,
+        };
+      }
+
+      prodMap.set(prod.id, {
+        ...prod,
         stockBySize: nextStockMap,
         inventoryQuantity: nextTotal,
         inStock: nextTotal > 0,
-      };
-    } else {
-      store.productPatches[prod.id] = {
-        ...store.productPatches[prod.id],
-        sizes,
-        stockBySize: nextStockMap,
-        stockFloor: floor,
-        stockCeiling: ceiling,
-      };
-    }
-
-    prodMap.set(prod.id, {
-      ...prod,
-      stockBySize: nextStockMap,
-      inventoryQuantity: nextTotal,
-      inStock: nextTotal > 0,
-    });
-
-    if (nextTotal <= floor) {
-      maybeEmitStockAlarm(store, {
-        productId: prod.id,
-        productTitle: prod.title,
-        totalQty: nextTotal,
-        floor,
-        ceiling,
-        recipientEmail: store.superuser?.email || 'ops@offsideapparel.internal',
       });
+
+      if (nextTotal <= floor) {
+        maybeEmitStockAlarm(store, {
+          productId: prod.id,
+          productTitle: prod.title,
+          totalQty: nextTotal,
+          floor,
+          ceiling,
+          recipientEmail: store.superuser?.email || 'ops@offsideapparel.internal',
+        });
+      }
     }
   }
 
   const orderRecord: CustomerOrderRecord = {
     orderNumber: orderNum,
     userId: user.id,
-    shopifyOrderRef: shopifyRef,
+    orderRef,
     date: orderDate,
     items: cleanItems,
     shippingMethod: customer.shippingMethod === 'standard' ? 'standard' : 'express',
     paymentMethod:
-      customer.paymentMethod === 'shopify_pay'
-        ? 'shopify_pay'
+      customer.paymentMethod === 'paynow'
+        ? 'paynow'
+        : customer.paymentMethod === 'offside_vault'
+        ? 'offside_vault'
         : customer.paymentMethod === 'apple_pay'
         ? 'apple_pay'
         : 'card',
     discountCode: customer.discountCode ? customer.discountCode.slice(0, 32) : undefined,
-    discountPercentage,
+    discountPercentage: computed.discountPercentage,
     subtotal,
     discountAmount,
     shippingAmount,
@@ -1290,7 +1756,7 @@ export function createOrderOnServer(params: {
     total,
     estimatedDelivery,
     status: 'Confirmed',
-    stockDeducted: true,
+    stockDeducted: shouldDeduct,
     createdAtMillis: Date.now(),
     source: 'server',
   };
@@ -1309,31 +1775,31 @@ export function createOrderOnServer(params: {
     phone: String(customer.phone || '').slice(0, 32),
   };
 
-  const courier = isExpress ? 'DHL Express Athlete Priority' : 'Carbon-Neutral Ground Fleet';
-  const trackingNumber = `DHL-EXP-${Math.floor(100000000 + Math.random() * 900000000)}-INT`;
+  const courier = isExpress ? 'Express Priority Courier' : 'Standard Delivery Courier';
+  const trackingNumber = `ZW-EXP-${Math.floor(100000000 + Math.random() * 900000000)}-OA`;
 
   const checkpoints: TrackingCheckpoint[] = [
     {
       step: 'Ordered',
       timestamp: `${orderDate}, ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-      location: 'Offside Storefront',
-      description: 'Payment authorized & order logged to database',
+      location: 'Offside Apparell Storefront',
+      description: 'Payment authorized & order logged to Offside Apparell',
       completed: true,
       active: true,
     },
     {
       step: 'Processing',
       timestamp: 'Scheduled',
-      location: 'Zurich Performance Garment Lab',
-      description: 'Garments pulled from inventory bay for ultrasonic seam QA inspection',
+      location: 'Harare Dispatch Hub',
+      description: 'Garments pulled from inventory bay for quality inspection',
       completed: false,
       active: false,
     },
     {
       step: 'Shipped',
       timestamp: 'Pending Dispatch',
-      location: 'Courier International Sorting Bay',
-      description: 'Courier handover and temperature-controlled flight loading',
+      location: 'Courier Dispatch Hub',
+      description: 'Courier handover and scheduled transit loading',
       completed: false,
       active: false,
     },
@@ -1341,7 +1807,7 @@ export function createOrderOnServer(params: {
       step: 'Delivered',
       timestamp: `Estimated ${estimatedDelivery}`,
       location: `${shippingInfo.city}, ${shippingInfo.country}`,
-      description: 'Direct handoff at destination facility',
+      description: 'Direct handoff at delivery address',
       completed: false,
       active: false,
     },
@@ -1349,14 +1815,14 @@ export function createOrderOnServer(params: {
 
   const tracking: ShipmentTrackingRecord = {
     orderNumber: orderNum,
-    shopifyOrderRef: shopifyRef,
+    orderRef,
     currentStatus: 'Ordered',
     courier,
     trackingNumber,
     orderDate,
     estimatedDelivery,
     athleteName: `${shippingInfo.firstName} ${shippingInfo.lastName}`.trim() || user.fullName,
-    athleteId: shippingInfo.athleteId || 'PRO-ATHLETE-ACTIVE',
+    athleteId: shippingInfo.athleteId || '',
     destination: `${shippingInfo.city}, ${shippingInfo.country}`,
     items: cleanItems.map((it) => ({
       title: it.title,
@@ -1370,14 +1836,14 @@ export function createOrderOnServer(params: {
   appendLogInternal(
     store,
     'CUSTOMER_ORDER_CREATED',
-    `Order ${orderNum} ($${total}) placed by @${user.username} with per-size stock reserved.`,
+    `Order ${orderNum} ($${total}) placed by @${user.username}${shouldDeduct ? ' with per-size stock reserved' : ''}.`,
     'success'
   );
   writeStore(store);
 
   return {
     orderNumber: orderNum,
-    shopifyOrderRef: shopifyRef,
+    orderRef,
     date: orderDate,
     items,
     customer,
@@ -1390,7 +1856,7 @@ export function createOrderOnServer(params: {
     status: 'Confirmed',
     dispatchCourier: courier,
     trackingNumber,
-    stockDeducted: true,
+    stockDeducted: shouldDeduct,
   };
 }
 
@@ -1465,7 +1931,7 @@ export function dispatchOrderOnServer(
   });
 
   found.order.status = params.nextStatus;
-  found.order.dispatchCourier = (params.courier || found.order.dispatchCourier || 'DHL Express Athlete Priority').slice(0, 100);
+  found.order.dispatchCourier = (params.courier || found.order.dispatchCourier || 'Express Priority Courier').slice(0, 100);
   found.order.trackingNumber = (params.trackingNumber || found.order.trackingNumber || '').slice(0, 64);
   if (params.dispatchNotes?.trim()) {
     found.order.dispatchNotes = params.dispatchNotes.trim().slice(0, 300);
@@ -1510,6 +1976,267 @@ export function dispatchOrderOnServer(
   );
   writeStore(store);
   return found.order;
+}
+
+export function getWooSyncState(): WooSyncState {
+  const store = readStore();
+  return store.wooSync;
+}
+
+export function updateWooSyncState(updates: Partial<WooSyncState>): WooSyncState {
+  const store = readStore();
+  store.wooSync = {
+    ...store.wooSync,
+    ...updates,
+    productLinks: updates.productLinks ?? store.wooSync.productLinks,
+    orderLinks: updates.orderLinks ?? store.wooSync.orderLinks,
+  };
+  writeStore(store);
+  return store.wooSync;
+}
+
+export function getEffectiveServerProducts(additionalProducts?: Product[]): Product[] {
+  const store = readStore();
+  const deletedSet = new Set(store.deletedProductIds);
+  const mergedBase = INITIAL_PRODUCTS.filter((p) => !deletedSet.has(p.id)).map((p) => {
+    const patch = store.productPatches[p.id];
+    if (!patch) return p;
+    const sizes = patch.sizes ?? p.sizes;
+    const stockBySize = patch.stockBySize ?? p.stockBySize;
+    const totalQty = stockBySize
+      ? sizes.reduce((sum, sz) => sum + Math.max(0, Math.floor(Number(stockBySize[sz] ?? 0))), 0)
+      : p.inventoryQuantity;
+    return {
+      ...p,
+      ...patch,
+      sizes,
+      stockBySize,
+      inventoryQuantity: totalQty,
+      inStock: totalQty > 0,
+    };
+  });
+
+  const createdVisible = store.createdProducts.filter((p) => !deletedSet.has(p.id));
+  const combined = [...createdVisible, ...mergedBase];
+  const existingIds = new Set(combined.map((p) => p.id));
+
+  if (Array.isArray(additionalProducts)) {
+    for (const extra of additionalProducts) {
+      if (extra && extra.id && !deletedSet.has(extra.id) && !existingIds.has(extra.id)) {
+        combined.push(extra);
+        existingIds.add(extra.id);
+      }
+    }
+  }
+  return combined;
+}
+
+export function upsertWooSyncedProductOnServer(params: {
+  wooProductId: number;
+  productData: Omit<Product, 'id'>;
+  actorLabel: string;
+}): { action: 'created' | 'updated'; product: Product } {
+  const store = readStore();
+  const { wooProductId, productData, actorLabel } = params;
+
+  let linkedLocalId: string | undefined;
+  for (const [localId, wId] of Object.entries(store.wooSync.productLinks)) {
+    if (wId === wooProductId) {
+      linkedLocalId = localId;
+      break;
+    }
+  }
+
+  if (!linkedLocalId && productData.skuCode) {
+    const existingBySku =
+      store.createdProducts.find((p) => p.skuCode.toLowerCase() === productData.skuCode.toLowerCase()) ||
+      INITIAL_PRODUCTS.find((p) => p.skuCode.toLowerCase() === productData.skuCode.toLowerCase());
+    if (existingBySku) {
+      linkedLocalId = existingBySku.id;
+    }
+  }
+
+  const sizes = cleanSizesList(productData.sizes);
+  const stockBySize: Partial<Record<GarmentSize, number>> = {};
+  for (const sz of sizes) {
+    stockBySize[sz] = Math.max(0, Math.min(100000, Math.floor(Number(productData.stockBySize?.[sz] ?? 0))));
+  }
+  const totalQty = sizes.reduce((sum, sz) => sum + (stockBySize[sz] ?? 0), 0);
+
+  if (linkedLocalId) {
+    store.deletedProductIds = store.deletedProductIds.filter((id) => id !== linkedLocalId);
+    const createdIdx = store.createdProducts.findIndex((p) => p.id === linkedLocalId);
+    if (createdIdx > -1) {
+      const updated: Product = {
+        ...store.createdProducts[createdIdx],
+        ...productData,
+        id: linkedLocalId,
+        sizes,
+        stockBySize,
+        inventoryQuantity: totalQty,
+        inStock: totalQty > 0,
+      };
+      store.createdProducts[createdIdx] = updated;
+      store.wooSync.productLinks[linkedLocalId] = wooProductId;
+      appendLogInternal(
+        store,
+        'WOO_PRODUCT_UPDATED',
+        `${actorLabel} synced "${updated.title}" from WooCommerce #${wooProductId} (${totalQty} units).`,
+        'info'
+      );
+      writeStore(store);
+      return { action: 'updated', product: updated };
+    }
+
+    const baseProd = INITIAL_PRODUCTS.find((p) => p.id === linkedLocalId);
+    if (baseProd) {
+      store.productPatches[linkedLocalId] = {
+        ...store.productPatches[linkedLocalId],
+        category: productData.category,
+        sizingType: productData.sizingType,
+        sizes,
+        stockBySize,
+        price: productData.price,
+        compareAtPrice: productData.compareAtPrice,
+      };
+      store.wooSync.productLinks[linkedLocalId] = wooProductId;
+      const merged: Product = {
+        ...baseProd,
+        ...store.productPatches[linkedLocalId],
+        sizes,
+        stockBySize,
+        inventoryQuantity: totalQty,
+        inStock: totalQty > 0,
+      };
+      appendLogInternal(
+        store,
+        'WOO_PRODUCT_UPDATED',
+        `${actorLabel} updated "${merged.title}" from WooCommerce #${wooProductId} (${totalQty} units).`,
+        'info'
+      );
+      writeStore(store);
+      return { action: 'updated', product: merged };
+    }
+  }
+
+  const newId = `offside-woo-${wooProductId}`;
+  const created: Product = {
+    ...productData,
+    id: newId,
+    sizes,
+    stockBySize,
+    inventoryQuantity: totalQty,
+    inStock: totalQty > 0,
+  };
+  store.deletedProductIds = store.deletedProductIds.filter((id) => id !== newId);
+  const existingIdx = store.createdProducts.findIndex((p) => p.id === newId);
+  if (existingIdx > -1) {
+    store.createdProducts[existingIdx] = created;
+  } else {
+    store.createdProducts.unshift(created);
+  }
+  store.wooSync.productLinks[newId] = wooProductId;
+  appendLogInternal(
+    store,
+    'WOO_PRODUCT_IMPORTED',
+    `${actorLabel} imported "${created.title}" from WooCommerce #${wooProductId} (${totalQty} units).`,
+    'success'
+  );
+  writeStore(store);
+  return { action: existingIdx > -1 ? 'updated' : 'created', product: created };
+}
+
+export function removeWooSyncedProductOnServer(wooProductId: number, actorLabel: string): boolean {
+  const store = readStore();
+  let linkedLocalId: string | undefined;
+  for (const [localId, wId] of Object.entries(store.wooSync.productLinks)) {
+    if (wId === wooProductId) {
+      linkedLocalId = localId;
+      break;
+    }
+  }
+  if (!linkedLocalId) return false;
+  store.createdProducts = store.createdProducts.filter((p) => p.id !== linkedLocalId);
+  if (!store.deletedProductIds.includes(linkedLocalId)) {
+    store.deletedProductIds.push(linkedLocalId);
+  }
+  delete store.productPatches[linkedLocalId];
+  delete store.wooSync.productLinks[linkedLocalId];
+  appendLogInternal(
+    store,
+    'WOO_PRODUCT_REMOVED',
+    `${actorLabel} archived SKU ${linkedLocalId} after WooCommerce #${wooProductId} deletion.`,
+    'warning'
+  );
+  writeStore(store);
+  return true;
+}
+
+export function upsertWooSyncedOrderOnServer(params: {
+  wooOrderId: number;
+  entry: PersistedOrderEntry;
+  actorLabel: string;
+}): { action: 'created' | 'updated'; orderNumber: string } {
+  const store = readStore();
+  const { wooOrderId, entry, actorLabel } = params;
+
+  let existingNumber: string | undefined;
+  for (const [ordNum, wOrdId] of Object.entries(store.wooSync.orderLinks)) {
+    if (wOrdId === wooOrderId) {
+      existingNumber = ordNum;
+      break;
+    }
+  }
+
+  const targetOrderNum = existingNumber || entry.order.orderNumber;
+  const idx = store.orders.findIndex((o) => o.order.orderNumber === targetOrderNum);
+
+  if (idx > -1) {
+    store.orders[idx] = {
+      ...store.orders[idx],
+      order: {
+        ...store.orders[idx].order,
+        ...entry.order,
+        orderNumber: targetOrderNum,
+      },
+      shipping: entry.shipping,
+      tracking: {
+        ...entry.tracking,
+        orderNumber: targetOrderNum,
+      },
+    };
+    store.wooSync.orderLinks[targetOrderNum] = wooOrderId;
+    appendLogInternal(
+      store,
+      'WOO_ORDER_UPDATED',
+      `${actorLabel} synced WooCommerce Order #${wooOrderId} -> ${targetOrderNum} (${entry.order.status}).`,
+      'info'
+    );
+    writeStore(store);
+    return { action: 'updated', orderNumber: targetOrderNum };
+  }
+
+  const normalizedEntry: PersistedOrderEntry = {
+    ...entry,
+    order: { ...entry.order, orderNumber: targetOrderNum },
+    tracking: { ...entry.tracking, orderNumber: targetOrderNum },
+  };
+  store.orders.unshift(normalizedEntry);
+  store.wooSync.orderLinks[targetOrderNum] = wooOrderId;
+  appendLogInternal(
+    store,
+    'WOO_ORDER_IMPORTED',
+    `${actorLabel} imported WooCommerce Order #${wooOrderId} as ${targetOrderNum} ($${entry.order.total}).`,
+    'success'
+  );
+  writeStore(store);
+  return { action: 'created', orderNumber: targetOrderNum };
+}
+
+export function getOrderEntryForWooSync(orderNumber: string): PersistedOrderEntry | null {
+  const clean = orderNumber.trim().toUpperCase();
+  const store = readStore();
+  return store.orders.find((e) => e.order.orderNumber === clean) || null;
 }
 
 export class HttpError extends Error {

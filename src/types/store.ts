@@ -2,18 +2,47 @@ export type GarmentSize = string;
 
 export const ALL_GARMENT_SIZES: GarmentSize[] = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
 
+export const STOREFRONT_CATEGORIES = [
+  'Offside Sportswear',
+  'Offside Industrial',
+  'Makokoba University',
+  'Sabeth Corporate Wear',
+] as const;
+
+export type StorefrontCategory = (typeof STOREFRONT_CATEGORIES)[number];
+
 export type ProductCategory = string;
 
-export const PREDEFINED_PRODUCT_CATEGORIES: string[] = [
-  'Tops',
-  'Bottoms',
-  'Outerwear',
-  'Accessories',
-  'Footwear',
-  'Compression',
-  'Headwear',
-  'Bags & Packs',
-];
+export const PREDEFINED_PRODUCT_CATEGORIES: string[] = [...STOREFRONT_CATEGORIES];
+
+export function normalizeProductCategory(rawCategory?: string): StorefrontCategory {
+  const lower = String(rawCategory || '').trim().toLowerCase();
+  if (!lower) return 'Offside Sportswear';
+  if (lower.includes('makokoba') || lower.includes('university') || lower.includes('campus')) {
+    return 'Makokoba University';
+  }
+  if (
+    lower.includes('industrial') ||
+    lower.includes('workwear') ||
+    lower.includes('ppe') ||
+    lower.includes('safety') ||
+    lower.includes('overall') ||
+    lower.includes('coverall')
+  ) {
+    return 'Offside Industrial';
+  }
+  if (
+    lower.includes('sabeth') ||
+    lower.includes('corporate') ||
+    lower.includes('office') ||
+    lower.includes('hospitality') ||
+    lower.includes('formal') ||
+    lower.includes('executive')
+  ) {
+    return 'Sabeth Corporate Wear';
+  }
+  return 'Offside Sportswear';
+}
 
 export type SizingType =
   | 'apparel_alpha'
@@ -52,11 +81,39 @@ export const SIZING_TYPE_PRESETS: SizingTypePreset[] = [
   },
   {
     id: 'footwear_us',
-    label: 'Footwear (US 7–13)',
-    shortLabel: 'Footwear (US)',
+    label: 'Footwear (US 1–13)',
+    shortLabel: 'Footwear (1–13)',
     description: 'Track spikes, pitch cleats & training shoes',
-    availableSizes: ['US 7', 'US 8', 'US 9', 'US 10', 'US 11', 'US 12', 'US 13'],
-    defaultSelectedSizes: ['US 8', 'US 9', 'US 10', 'US 11', 'US 12'],
+    availableSizes: [
+      'US 1',
+      'US 2',
+      'US 3',
+      'US 4',
+      'US 5',
+      'US 6',
+      'US 7',
+      'US 8',
+      'US 9',
+      'US 10',
+      'US 11',
+      'US 12',
+      'US 13',
+    ],
+    defaultSelectedSizes: [
+      'US 1',
+      'US 2',
+      'US 3',
+      'US 4',
+      'US 5',
+      'US 6',
+      'US 7',
+      'US 8',
+      'US 9',
+      'US 10',
+      'US 11',
+      'US 12',
+      'US 13',
+    ],
   },
   {
     id: 'dual_fit',
@@ -96,7 +153,7 @@ export const ALL_SIZING_TYPES: SizingType[] = SIZING_TYPE_PRESETS.map((p) => p.i
 
 export interface Product {
   id: string;
-  shopifyId: string;
+  skuCode: string;
   title: string;
   handle: string;
   tagline: string;
@@ -155,14 +212,16 @@ export interface CartItem {
   image: string;
 }
 
-export interface ShopifyConfig {
-  storeDomain: string;
-  storefrontAccessToken: string;
-  apiVersion: string;
+export interface StoreCommerceConfig {
+  storeName: string;
+  currency: 'USD' | 'EUR' | 'GBP';
+  taxRatePercent: number;
+  expressShippingFee: number;
+  standardShippingFee: number;
+  freeShippingThreshold: number;
+  autoDeductStock: boolean;
   syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
-  lastSyncedAt: string | null;
-  mode: 'synced-cache' | 'live-shopify';
-  autoSync: boolean;
+  lastAuditAt: string | null;
   itemsCount: number;
 }
 
@@ -172,6 +231,72 @@ export interface SyncLogEntry {
   event: string;
   details: string;
   status: 'success' | 'info' | 'warning';
+}
+
+export type PaynowPaymentMode = 'web' | 'ecocash' | 'onemoney';
+
+export interface PaynowConfigStatus {
+  configured: boolean;
+  modes: PaynowPaymentMode[];
+}
+
+export interface PaynowInitResult {
+  reference: string;
+  mode: PaynowPaymentMode;
+  amount: number;
+  currency: string;
+  status: string;
+  redirectUrl?: string;
+  instructions?: string;
+  innbucksInfo?: {
+    authorizationcode: string;
+    deep_link_url: string;
+    qr_code: string;
+    expires_at?: string;
+  }[];
+}
+
+export interface PaynowStatusResult {
+  reference: string;
+  mode: PaynowPaymentMode;
+  amount: number;
+  status: string;
+  paid: boolean;
+  paynowReference?: string;
+  consumed?: boolean;
+}
+
+export interface WooCommerceStatus {
+  configured: boolean;
+  webhookSecretConfigured: boolean;
+  storeHost: string | null;
+  webhookUrl: string;
+  autoSyncOrders: boolean;
+  lastSyncAt: string | null;
+  lastSyncDirection: 'pull_products' | 'push_products' | 'pull_orders' | 'webhook' | null;
+  lastError: string | null;
+  linkedProductsCount: number;
+  linkedOrdersCount: number;
+}
+
+export interface WooCommerceTestResult {
+  ok: boolean;
+  storeHost: string;
+  storeName?: string;
+  wcVersion?: string;
+  currency?: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface WooCommerceSyncSummary {
+  ok: boolean;
+  direction: 'pull_products' | 'push_products' | 'pull_orders';
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  message: string;
+  status: WooCommerceStatus;
 }
 
 export interface CheckoutCustomerInfo {
@@ -187,7 +312,9 @@ export interface CheckoutCustomerInfo {
   country: string;
   phone: string;
   shippingMethod: 'express' | 'standard';
-  paymentMethod: 'card' | 'shopify_pay' | 'apple_pay';
+  paymentMethod: 'card' | 'offside_vault' | 'apple_pay' | 'paynow';
+  paynowMode?: PaynowPaymentMode;
+  paynowReference?: string;
   discountCode: string;
   discountPercentage: number;
 }
@@ -196,7 +323,7 @@ export type OrderStatus = 'Confirmed' | 'Preparing Shipment' | 'Dispatched' | 'D
 
 export interface ConfirmedOrder {
   orderNumber: string;
-  shopifyOrderRef: string;
+  orderRef: string;
   date: string;
   items: CartItem[];
   customer: CheckoutCustomerInfo;
@@ -227,7 +354,7 @@ export interface TrackingCheckpoint {
 
 export interface ShipmentTrackingRecord {
   orderNumber: string;
-  shopifyOrderRef: string;
+  orderRef: string;
   currentStatus: ShipmentStatus;
   courier: string;
   trackingNumber: string;
@@ -262,7 +389,7 @@ export const ALL_STAFF_PERMISSIONS: StaffPermission[] = [
 export interface StaffPermissionMeta {
   key: StaffPermission;
   label: string;
-  module: 'Stock & Alarms' | 'Inventory' | 'Order Dispatch' | 'Integrations';
+  module: 'Stock & Alarms' | 'Inventory' | 'Order Dispatch' | 'Commerce Core';
   description: string;
 }
 
@@ -299,9 +426,9 @@ export const STAFF_PERMISSION_CATALOG: StaffPermissionMeta[] = [
   },
   {
     key: 'manage_integrations',
-    label: 'Manage Storefront Integrations',
-    module: 'Integrations',
-    description: 'Configure Shopify API endpoints, trigger catalog syncs, run webhooks, and view audit logs.',
+    label: 'Manage Commerce Core & Logs',
+    module: 'Commerce Core',
+    description: 'Configure internal checkout tax/shipping rates, run catalog integrity audits, and view audit logs.',
   },
 ];
 
@@ -337,8 +464,8 @@ export const DEFAULT_RIGHTS_PROFILES: RightsProfileDefinition[] = [
   },
   {
     id: 'profile-integrations-specialist',
-    name: 'Integrations & Sync Specialist',
-    description: 'Maintains Shopify API credentials, webhook simulations, and catalog sync handshakes.',
+    name: 'Commerce Engine Specialist',
+    description: 'Maintains internal checkout pricing, shipping rules, catalog audits, and audit logs.',
     permissions: ['manage_integrations'],
     builtIn: true,
   },
@@ -352,7 +479,7 @@ export const DEFAULT_RIGHTS_PROFILES: RightsProfileDefinition[] = [
   {
     id: 'profile-full-operations',
     name: 'Full Operations Staff',
-    description: 'Complete day-to-day operational access across stock, catalog, dispatch, and integrations.',
+    description: 'Complete day-to-day operational access across stock, catalog, dispatch, and commerce engine.',
     permissions: [...ALL_STAFF_PERMISSIONS],
     builtIn: true,
   },
@@ -395,11 +522,11 @@ export interface CustomerOrderItem {
 export interface CustomerOrderRecord {
   orderNumber: string;
   userId: string;
-  shopifyOrderRef: string;
+  orderRef: string;
   date: string;
   items: CustomerOrderItem[];
   shippingMethod: 'express' | 'standard';
-  paymentMethod: 'card' | 'shopify_pay' | 'apple_pay';
+  paymentMethod: 'card' | 'offside_vault' | 'apple_pay' | 'paynow';
   discountCode?: string;
   discountPercentage?: number;
   subtotal: number;

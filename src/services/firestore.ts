@@ -28,7 +28,7 @@ import {
   GarmentSize,
   Product,
   ProductCategory,
-  ShopifyConfig,
+  StoreCommerceConfig,
   SizingType,
   SyncLogEntry,
   CartItem,
@@ -46,6 +46,7 @@ import {
 } from '../types/store';
 export type { CustomerOrderItem, CustomerOrderRecord, OrderPrivateShippingInfo };
 import { INITIAL_PRODUCTS } from '../data/products';
+import { calculateOrderTotals, DEFAULT_COMMERCE_CONFIG } from './ecommerce';
 import {
   DEFAULT_STOCK_CEILING,
   DEFAULT_STOCK_FLOOR,
@@ -97,31 +98,31 @@ export const INITIAL_PROMOTIONS: FirestorePromotion[] = [
     tagline: 'Muscular Stabilization Program',
     title: 'Squad Bundle: Buy 2 Get 1 Free on Apex Compression',
     description:
-      'Equip your training squad with 22-26 mmHg graduated compression shorts designed to minimize eccentric hamstring micro-tears during decelerations.',
+      'Equip your training squad with graduated compression shorts designed for comfort and support during training and match play.',
     promoCode: 'SQUADPRO',
     discountValue: 'BUY 2 GET 1',
     discountPercent: 25,
     validUntil: 'Available for Clubs & National Squads',
     image: '/src/assets/images/product_compression_tights_1793037646698.jpg',
-    highlightPill: '22-26 mmHg Compression',
-    categoryLink: 'Pitch & Field',
+    highlightPill: 'Ergonomic Compression Fit',
+    categoryLink: 'Offside Sportswear',
     active: true,
     sortOrder: 2,
   },
   {
     id: 'promo-3',
-    badge: 'Extreme Weather Launch',
-    tagline: '20,000mm HydroZero™ Technology',
-    title: 'Complimentary Pro Athlete Bag with Storm Shell Orders',
+    badge: 'All-Weather Launch',
+    tagline: 'Weather-Sealed Outerwear',
+    title: 'All-Weather Outerwear Dispatch',
     description:
-      'Order any VaporWeave or HydroZero™ technical waterproof outerwear and automatically receive a complimentary ballistic waterproof athlete gear pack.',
-    promoCode: 'STORMREADY',
-    discountValue: 'FREE $75 GIFT',
-    discountPercent: 15,
-    validUntil: 'Limited First 150 Weather Orders',
+      'Order technical waterproof outerwear built for matchday sidelines and daily travel.',
+    promoCode: '',
+    discountValue: 'FEATURED',
+    discountPercent: 0,
+    validUntil: 'In Stock Now',
     image: '/src/assets/images/product_technical_jacket_1793037646546.jpg',
-    highlightPill: '20,000mm Hydrostatic Barrier',
-    categoryLink: 'Outerwear',
+    highlightPill: 'Sealed Weather Protection',
+    categoryLink: 'Offside Sportswear',
     active: true,
     sortOrder: 3,
   },
@@ -165,7 +166,17 @@ const toSafeId = (raw: string): string => {
 
 function sanitizeCategory(rawCategory: string | undefined): ProductCategory {
   const clean = clampStr(rawCategory, 60);
-  return clean.length >= 2 ? clean : 'Tops';
+  const lower = clean.toLowerCase();
+  if (lower.includes('makokoba') || lower.includes('university') || lower.includes('campus')) {
+    return 'Makokoba University';
+  }
+  if (lower.includes('industrial') || lower.includes('workwear') || lower.includes('ppe') || lower.includes('safety')) {
+    return 'Offside Industrial';
+  }
+  if (lower.includes('sabeth') || lower.includes('corporate') || lower.includes('uniform') || lower.includes('hospitality')) {
+    return 'Sabeth Corporate Wear';
+  }
+  return 'Offside Sportswear';
 }
 
 function sanitizeSizingType(
@@ -183,7 +194,7 @@ function sanitizeSizes(rawSizes: GarmentSize[] | undefined): GarmentSize[] {
   const cleaned = (rawSizes || ['M', 'L'])
     .map((s) => clampStr(String(s ?? ''), 20))
     .filter((s) => s.length >= 1);
-  return cleaned.length > 0 ? Array.from(new Set(cleaned)).slice(0, 10) : ['M'];
+  return cleaned.length > 0 ? Array.from(new Set(cleaned)).slice(0, 16) : ['M'];
 }
 
 function sanitizeColors(
@@ -263,7 +274,7 @@ export function subscribeToProducts(
 
         return {
           id: d.id,
-          shopifyId: data.shopifyId,
+          skuCode: String(data.skuCode || d.id),
           title: data.title,
           handle: data.handle,
           tagline: data.tagline,
@@ -350,7 +361,7 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
   try {
     const prodSnap = await getDocs(collection(db, 'products'));
     const promoSnap = await getDocs(collection(db, 'promotions'));
-    const integSnap = await getDoc(doc(db, 'integrations', 'shopify'));
+    const integSnap = await getDoc(doc(db, 'integrations', 'ecommerce'));
 
     const batch = writeBatch(db);
     let hasWrites = false;
@@ -365,7 +376,7 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
         const ceiling = Math.max(floor, getProductCeiling(p));
 
         const payload: Record<string, unknown> = {
-          shopifyId: clampStr(p.shopifyId, 128),
+          skuCode: clampStr(p.skuCode, 128),
           title: clampStr(p.title, 120),
           handle: toHandle(p.handle),
           tagline: clampStr(p.tagline, 160),
@@ -429,14 +440,16 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
 
     if (!integSnap.exists()) {
       hasWrites = true;
-      batch.set(doc(db, 'integrations', 'shopify'), {
-        storeDomain: 'offside-apparel.myshopify.com',
-        storefrontAccessToken: 'shpat_08f9a91c7849e7019d5b0012b',
-        apiVersion: '2024-01',
+      batch.set(doc(db, 'integrations', 'ecommerce'), {
+        storeName: DEFAULT_COMMERCE_CONFIG.storeName,
+        currency: DEFAULT_COMMERCE_CONFIG.currency,
+        taxRatePercent: DEFAULT_COMMERCE_CONFIG.taxRatePercent,
+        expressShippingFee: DEFAULT_COMMERCE_CONFIG.expressShippingFee,
+        standardShippingFee: DEFAULT_COMMERCE_CONFIG.standardShippingFee,
+        freeShippingThreshold: DEFAULT_COMMERCE_CONFIG.freeShippingThreshold,
+        autoDeductStock: DEFAULT_COMMERCE_CONFIG.autoDeductStock,
         syncStatus: 'synced',
-        lastSyncedAt: new Date().toISOString(),
-        mode: 'synced-cache',
-        autoSync: true,
+        lastAuditAt: new Date().toISOString(),
         itemsCount: INITIAL_PRODUCTS.length,
         updatedAt: serverTimestamp(),
       });
@@ -457,11 +470,11 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
 }
 
 export async function createProductInFirestore(
-  newProductData: Omit<Product, 'id' | 'shopifyId' | 'handle'> & { handle?: string }
+  newProductData: Omit<Product, 'id' | 'skuCode' | 'handle'> & { handle?: string }
 ): Promise<string> {
   const id = `offside-custom-${Date.now()}`;
   const path = `products/${id}`;
-  const shopifyId = `gid://shopify/Product/${Math.floor(8490000000000 + Math.random() * 9000000000)}`;
+  const skuCode = `OFF-SKU-${Math.floor(100000 + Math.random() * 900000)}`;
   const handle = toHandle(newProductData.handle || newProductData.title);
 
   const cleanSizes = sanitizeSizes(newProductData.sizes);
@@ -482,7 +495,7 @@ export async function createProductInFirestore(
   const cleanSizingType = sanitizeSizingType(newProductData.sizingType, cleanSizes, cleanCategory);
 
   const payload: Record<string, unknown> = {
-    shopifyId,
+    skuCode,
     title: clampStr(newProductData.title, 120, 'Technical Garment'),
     handle,
     tagline: clampStr(newProductData.tagline, 160, 'Minimalist Performance Apparel'),
@@ -702,8 +715,8 @@ export async function applyFlashPriceSyncInFirestore(
       updatedAt: serverTimestamp(),
     });
     await appendSyncLogInFirestore({
-      event: 'WEBHOOK: products/update',
-      details: `Flash pricing sync applied to SKU ${productId} (Updated to $${newPrice}).`,
+      event: 'INTERNAL_FLASH_DISCOUNT',
+      details: `5% promotional markdown applied to SKU ${productId} (Updated to $${newPrice}).`,
       status: 'success',
     });
   } catch (error) {
@@ -875,25 +888,35 @@ export async function deleteStockAlarmInFirestore(alarmId: string): Promise<void
   }
 }
 
-// ================= INTEGRATIONS & SYNC LOGS =================
+// ================= INTERNAL COMMERCE ENGINE & AUDIT LOGS =================
 
-export function subscribeToShopifyIntegration(
-  onData: (config: ShopifyConfig) => void
+export function subscribeToCommerceConfig(
+  onData: (config: StoreCommerceConfig) => void
 ): Unsubscribe {
-  const path = 'integrations/shopify';
+  const path = 'integrations/ecommerce';
   return onSnapshot(
-    doc(db, 'integrations', 'shopify'),
+    doc(db, 'integrations', 'ecommerce'),
     (snap) => {
       if (snap.exists()) {
         const d = snap.data();
+        const currency: 'USD' | 'EUR' | 'GBP' =
+          d.currency === 'EUR' || d.currency === 'GBP' ? d.currency : 'USD';
         onData({
-          storeDomain: d.storeDomain || 'offside-apparel.myshopify.com',
-          storefrontAccessToken: d.storefrontAccessToken || '',
-          apiVersion: d.apiVersion || '2024-01',
-          syncStatus: d.syncStatus || 'synced',
-          lastSyncedAt: d.lastSyncedAt || null,
-          mode: d.mode || 'synced-cache',
-          autoSync: Boolean(d.autoSync),
+          storeName: String(d.storeName || DEFAULT_COMMERCE_CONFIG.storeName),
+          currency,
+          taxRatePercent: Number(d.taxRatePercent ?? DEFAULT_COMMERCE_CONFIG.taxRatePercent),
+          expressShippingFee: Number(d.expressShippingFee ?? DEFAULT_COMMERCE_CONFIG.expressShippingFee),
+          standardShippingFee: Number(d.standardShippingFee ?? DEFAULT_COMMERCE_CONFIG.standardShippingFee),
+          freeShippingThreshold: Number(d.freeShippingThreshold ?? DEFAULT_COMMERCE_CONFIG.freeShippingThreshold),
+          autoDeductStock:
+            typeof d.autoDeductStock === 'boolean'
+              ? d.autoDeductStock
+              : DEFAULT_COMMERCE_CONFIG.autoDeductStock,
+          syncStatus:
+            d.syncStatus === 'idle' || d.syncStatus === 'syncing' || d.syncStatus === 'error'
+              ? d.syncStatus
+              : 'synced',
+          lastAuditAt: d.lastAuditAt ? String(d.lastAuditAt) : null,
           itemsCount: Number(d.itemsCount ?? INITIAL_PRODUCTS.length),
         });
       }
@@ -904,17 +927,21 @@ export function subscribeToShopifyIntegration(
   );
 }
 
-export async function saveShopifyConfigInFirestore(config: ShopifyConfig): Promise<void> {
-  const path = 'integrations/shopify';
+export async function saveCommerceConfigInFirestore(
+  config: StoreCommerceConfig
+): Promise<void> {
+  const path = 'integrations/ecommerce';
   try {
-    await setDoc(doc(db, 'integrations', 'shopify'), {
-      storeDomain: clampStr(config.storeDomain, 160, 'offside-apparel.myshopify.com'),
-      storefrontAccessToken: clampStr(config.storefrontAccessToken, 200),
-      apiVersion: config.apiVersion === '2024-04' ? '2024-04' : '2024-01',
-      syncStatus: config.syncStatus,
-      lastSyncedAt: clampStr(config.lastSyncedAt || new Date().toISOString(), 64),
-      mode: config.mode === 'live-shopify' ? 'live-shopify' : 'synced-cache',
-      autoSync: Boolean(config.autoSync),
+    await setDoc(doc(db, 'integrations', 'ecommerce'), {
+      storeName: clampStr(config.storeName, 120, DEFAULT_COMMERCE_CONFIG.storeName),
+      currency: config.currency === 'EUR' || config.currency === 'GBP' ? config.currency : 'USD',
+      taxRatePercent: Math.max(0, Math.min(30, Number(config.taxRatePercent) || 0)),
+      expressShippingFee: Math.max(0, Math.min(500, Number(config.expressShippingFee) || 0)),
+      standardShippingFee: Math.max(0, Math.min(500, Number(config.standardShippingFee) || 0)),
+      freeShippingThreshold: Math.max(0, Math.min(5000, Number(config.freeShippingThreshold) || 0)),
+      autoDeductStock: Boolean(config.autoDeductStock),
+      syncStatus: config.syncStatus || 'synced',
+      lastAuditAt: clampStr(config.lastAuditAt || new Date().toISOString(), 64),
       itemsCount: Math.max(0, Number(config.itemsCount) || 0),
       updatedAt: serverTimestamp(),
     });
@@ -978,22 +1005,27 @@ export async function createOrderInFirestore(
   items: CartItem[],
   customer: CheckoutCustomerInfo,
   discountPercentage: number,
-  currentProducts: Product[]
+  currentProducts: Product[],
+  commerceConfig?: StoreCommerceConfig
 ): Promise<ConfirmedOrder> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) {
     throw new Error('Please sign in with a verified Google account to place your order.');
   }
 
-  const subtotal = items.reduce((acc, item) => acc + item.price * item.quantity, 0);
-  const discountAmount = Math.round(subtotal * (discountPercentage / 100));
-  const shippingAmount = customer.shippingMethod === 'express' ? 24 : subtotal >= 150 ? 0 : 12;
-  const taxableAmount = Math.max(0, subtotal - discountAmount);
-  const taxAmount = Math.round(taxableAmount * 0.08);
-  const total = taxableAmount + shippingAmount + taxAmount;
+  const totals = calculateOrderTotals({
+    items,
+    shippingMethod: customer.shippingMethod,
+    discountPercentage,
+    config: commerceConfig,
+  });
+  const { subtotal, discountAmount, shippingAmount, taxAmount, total } = totals;
 
   const orderNum = `OF-${Math.floor(100000 + Math.random() * 900000)}`;
-  const shopifyRef = `gid://shopify/Order/${Math.floor(5800000000 + Math.random() * 900000000)}`;
+  const orderRef =
+    customer.paymentMethod === 'paynow' && customer.paynowReference
+      ? clampStr(customer.paynowReference, 128)
+      : `OF-REF-${Math.floor(5800000000 + Math.random() * 900000000)}`;
 
   const deliveryDate = new Date();
   deliveryDate.setDate(deliveryDate.getDate() + (customer.shippingMethod === 'express' ? 2 : 4));
@@ -1009,13 +1041,14 @@ export async function createOrderInFirestore(
   });
 
   const isAdminUser = await checkIsUserAdmin(user);
+  const shouldDeduct = isAdminUser && (commerceConfig?.autoDeductStock ?? true);
   const batch = writeBatch(db);
 
   // 1. Public-safe Order Summary (No PII)
   const orderDocPayload: Record<string, unknown> = {
     orderNumber: orderNum,
     userId: user.uid,
-    shopifyOrderRef: shopifyRef,
+    orderRef,
     date: orderDate,
     items: items.slice(0, 25).map((it) => ({
       productId: clampStr(it.productId, 128),
@@ -1034,7 +1067,7 @@ export async function createOrderInFirestore(
     total,
     estimatedDelivery,
     status: 'Confirmed',
-    stockDeducted: isAdminUser,
+    stockDeducted: shouldDeduct,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -1068,7 +1101,7 @@ export async function createOrderInFirestore(
     {
       step: 'Ordered',
       timestamp: `${orderDate}, ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-      location: 'Offside Storefront',
+      location: 'Offside Apparell Storefront',
       description: 'Payment authorized & order logged to database',
       completed: true,
       active: true,
@@ -1076,16 +1109,16 @@ export async function createOrderInFirestore(
     {
       step: 'Processing',
       timestamp: 'Scheduled',
-      location: 'Zurich Performance Garment Lab',
-      description: 'Garments pulled from inventory bay for ultrasonic seam QA inspection',
+      location: 'Harare Dispatch Hub',
+      description: 'Garments pulled from inventory bay for quality inspection',
       completed: false,
       active: false,
     },
     {
       step: 'Shipped',
       timestamp: 'Pending Dispatch',
-      location: 'Courier International Sorting Bay',
-      description: 'Courier handover and temperature-controlled flight loading',
+      location: 'Courier Dispatch Hub',
+      description: 'Courier handover and scheduled transit loading',
       completed: false,
       active: false,
     },
@@ -1093,7 +1126,7 @@ export async function createOrderInFirestore(
       step: 'Delivered',
       timestamp: `Estimated ${estimatedDelivery}`,
       location: `${clampStr(customer.city, 50)}, ${clampStr(customer.country, 50)}`,
-      description: 'Direct handoff at destination facility',
+      description: 'Direct handoff at delivery address',
       completed: false,
       active: false,
     },
@@ -1102,14 +1135,14 @@ export async function createOrderInFirestore(
   const trackingPayload: Record<string, unknown> = {
     orderNumber: orderNum,
     ownerId: user.uid,
-    shopifyOrderRef: shopifyRef,
+    orderRef,
     currentStatus: 'Ordered',
-    courier: isExpress ? 'DHL Express Athlete Priority' : 'Carbon-Neutral Ground Fleet',
-    trackingNumber: `DHL-EXP-${Math.floor(100000000 + Math.random() * 900000000)}-INT`,
+    courier: isExpress ? 'Express Priority Courier' : 'Standard Delivery Courier',
+    trackingNumber: `ZW-EXP-${Math.floor(100000000 + Math.random() * 900000000)}-OA`,
     orderDate,
     estimatedDelivery,
     athleteName: clampStr(`${customer.firstName} ${customer.lastName}`, 100),
-    athleteId: clampStr(customer.athleteId || 'PRO-ATHLETE-ACTIVE', 64),
+    athleteId: clampStr(customer.athleteId || '', 64),
     destination: clampStr(`${customer.city}, ${customer.country}`, 120),
     items: items.slice(0, 25).map((it) => ({
       title: clampStr(it.title, 120),
@@ -1124,7 +1157,7 @@ export async function createOrderInFirestore(
 
   // 4. Decrement per-size and total inventory in Firestore if signed-in user is Admin
   const breachedProducts: { productId: string; productTitle: string; totalQty: number; floor: number; ceiling: number }[] = [];
-  if (isAdminUser) {
+  if (shouldDeduct) {
     const prodMap = new Map<string, Product>();
     for (const p of currentProducts) prodMap.set(p.id, p);
 
@@ -1190,7 +1223,7 @@ export async function createOrderInFirestore(
 
   return {
     orderNumber: orderNum,
-    shopifyOrderRef: shopifyRef,
+    orderRef,
     date: orderDate,
     items,
     customer,
@@ -1201,7 +1234,7 @@ export async function createOrderInFirestore(
     total,
     estimatedDelivery,
     status: 'Confirmed',
-    stockDeducted: isAdminUser,
+    stockDeducted: shouldDeduct,
   };
 }
 
@@ -1218,7 +1251,7 @@ export async function getOrderTrackingFromFirestore(
       const d = snap.data();
       return {
         orderNumber: d.orderNumber,
-        shopifyOrderRef: d.shopifyOrderRef,
+        orderRef: d.orderRef,
         currentStatus: d.currentStatus,
         courier: d.courier,
         trackingNumber: d.trackingNumber,
@@ -1315,9 +1348,11 @@ function mapOrderDoc(
     typeof rawCreatedAt?.toMillis === 'function' ? Number(rawCreatedAt.toMillis()) : 0;
   const shippingMethod: 'express' | 'standard' =
     data.shippingMethod === 'standard' ? 'standard' : 'express';
-  const paymentMethod: 'card' | 'shopify_pay' | 'apple_pay' =
-    data.paymentMethod === 'shopify_pay'
-      ? 'shopify_pay'
+  const paymentMethod: 'card' | 'offside_vault' | 'apple_pay' | 'paynow' =
+    data.paymentMethod === 'paynow'
+      ? 'paynow'
+      : data.paymentMethod === 'offside_vault'
+      ? 'offside_vault'
       : data.paymentMethod === 'apple_pay'
       ? 'apple_pay'
       : 'card';
@@ -1332,7 +1367,7 @@ function mapOrderDoc(
   return {
     orderNumber: String(data.orderNumber || docId),
     userId: String(data.userId || ''),
-    shopifyOrderRef: String(data.shopifyOrderRef || ''),
+    orderRef: String(data.orderRef || ''),
     date: String(data.date || ''),
     items: Array.isArray(data.items)
       ? data.items.map((it: Record<string, unknown>) => ({

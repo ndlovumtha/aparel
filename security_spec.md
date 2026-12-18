@@ -15,7 +15,7 @@
    - An `/orders/{orderId}` document cannot be created without atomically creating `/orders/{orderId}/private/shipping` and `/tracking/{orderNumber}` in the same Firestore `WriteBatch` (enforced via `existsAfter` and `getAfter`).
 
 4. **Inventory, Variant & Alarm Protection**:
-   - Public storefront visitors may read `/products` and `/promotions`, but only verified Admins may create, update, or delete catalog SKUs, adjust per-size stock counts (`stockBySize`), update `stockFloor`/`stockCeiling`, manage `/promotions`, configure `/integrations/shopify`, read/write `/syncLogs`, or read/write `/stockAlarms`.
+   - Public storefront visitors may read `/products` and `/promotions`, but only verified Admins may create, update, or delete catalog SKUs, adjust per-size stock counts (`stockBySize`), update `stockFloor`/`stockCeiling`, manage `/promotions`, configure `/integrations/ecommerce`, read/write `/syncLogs`, or read/write `/stockAlarms`.
    - `stockBySize` maps are strictly allowlisted to `['XS', 'S', 'M', 'L', 'XL', 'XXL']` with bounded numeric counts; `stockCeiling >= stockFloor` is enforced on every write.
    - Order dispatch updates (`status`, `dispatchCourier`, `trackingNumber`, `dispatchNotes`, `dispatchedAt`, `stockDeducted`) and shipment checkpoint transitions are strictly restricted to verified Admins.
 
@@ -31,7 +31,7 @@
 
 1. **Unauthenticated Product Creation**: Anonymous client attempts `create` on `/products/fake-sku` -> `PERMISSION_DENIED`.
 2. **Non-Admin Stock Tampering**: Signed-in non-admin customer attempts `update` on `/products/offside-top-01` setting `inventoryQuantity: 9999` -> `PERMISSION_DENIED`.
-3. **Unverified Email Spoofing**: Attacker with `email: 'blujay1809@gmail.com'` and `email_verified: false` attempts admin write on `/integrations/shopify` -> `PERMISSION_DENIED`.
+3. **Unverified Email Spoofing**: Attacker with `email: 'blujay1809@gmail.com'` and `email_verified: false` attempts admin write on `/integrations/ecommerce` -> `PERMISSION_DENIED`.
 4. **Self-Assigned Admin Escalation**: Regular user attempts `create` on `/admins/{theirUid}` with `{ role: 'admin' }` -> `PERMISSION_DENIED`.
 5. **Shadow / Ghost Field Injection on Order**: Authenticated user attempts `create` on `/orders/OF-999111` with an extra field `isPaidOverride: true` -> `PERMISSION_DENIED`.
 6. **Identity Spoofing on Order**: User `uid-A` attempts `create` on `/orders/OF-999112` with `userId: 'uid-B'` -> `PERMISSION_DENIED`.

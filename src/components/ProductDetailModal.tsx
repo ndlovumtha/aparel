@@ -45,7 +45,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const { totalStock, floor } = evaluateProductStockHealth(product);
   const selectedSizeStock = getProductSizeStock(product, selectedSize);
   const isSizeOut = selectedSizeStock <= 0;
-  const isSizeLow = selectedSizeStock > 0 && selectedSizeStock <= Math.max(2, Math.floor(floor / Math.max(1, product.sizes.length)));
+  const isSizeLow =
+    selectedSizeStock > 0 &&
+    selectedSizeStock <= Math.max(2, Math.floor(floor / Math.max(1, product.sizes.length)));
 
   const handleSizeSelect = (sz: string) => {
     setSelectedSize(sz);
@@ -71,23 +73,24 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       : product.image;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 md:p-6">
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-[#0B1B3B]/65 backdrop-blur-sm flex items-center justify-center p-4 md:p-6">
       <div
-        className="relative bg-[#0d0f14] border border-[#232934] w-full max-w-4xl max-h-[92vh] overflow-y-auto shadow-2xl flex flex-col md:flex-row"
+        className="relative bg-white border border-slate-200 rounded-2xl w-full max-w-4xl max-h-[92vh] overflow-y-auto shadow-2xl flex flex-col md:flex-row"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Close Button */}
         <button
+          type="button"
           onClick={onClose}
           aria-label="Close Product View"
-          className="absolute top-4 right-4 z-20 p-2 bg-black/60 hover:bg-black text-slate-300 hover:text-white transition-colors cursor-pointer"
+          className="absolute top-4 right-4 z-20 p-2 bg-[#F6F8FC] hover:bg-[#0B1B3B] text-[#0B1B3B] hover:text-white rounded-lg border border-slate-200 transition-colors cursor-pointer"
         >
           <X className="w-5 h-5" />
         </button>
 
         {/* Left Column: Gallery / High-Res View with Fabric Switcher */}
-        <div className="md:w-1/2 bg-[#12151b] p-6 flex flex-col justify-between border-b md:border-b-0 md:border-r border-[#1e232e]">
-          <div className="relative aspect-square w-full overflow-hidden bg-black/40 border border-[#202530]">
+        <div className="md:w-1/2 bg-[#F6F8FC] p-6 flex flex-col justify-between border-b md:border-b-0 md:border-r border-slate-200">
+          <div className="relative aspect-square w-full overflow-hidden bg-white border border-slate-200 rounded-xl">
             <img
               src={currentDisplayImage}
               alt={product.title}
@@ -95,7 +98,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               className="w-full h-full object-cover object-center transition-all duration-300"
             />
             {activeImageTab === 'fabric' && (
-              <div className="absolute bottom-2 left-2 bg-black/80 text-[10px] uppercase font-mono px-2 py-1 text-[#ccff00]">
+              <div className="absolute bottom-2 left-2 bg-[#0B1B3B] text-[10px] uppercase font-mono px-2.5 py-1 rounded text-white font-bold">
                 Macro Weave Specimen
               </div>
             )}
@@ -105,21 +108,23 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
           {product.detailImage && (
             <div className="flex gap-2 mt-4">
               <button
+                type="button"
                 onClick={() => setActiveImageTab('main')}
-                className={`flex-1 py-1.5 px-3 text-xs uppercase font-medium border text-center transition-colors cursor-pointer ${
+                className={`flex-1 py-2 px-3 text-xs uppercase font-bold rounded-lg border text-center transition-colors cursor-pointer ${
                   activeImageTab === 'main'
-                    ? 'border-[#ccff00] text-white bg-[#1b202a]'
-                    : 'border-[#232934] text-slate-400 hover:text-white'
+                    ? 'border-[#0B1B3B] text-white bg-[#0B1B3B]'
+                    : 'border-slate-200 bg-white text-slate-600 hover:text-[#0B1B3B]'
                 }`}
               >
                 Silhouette
               </button>
               <button
+                type="button"
                 onClick={() => setActiveImageTab('fabric')}
-                className={`flex-1 py-1.5 px-3 text-xs uppercase font-medium border text-center transition-colors cursor-pointer ${
+                className={`flex-1 py-2 px-3 text-xs uppercase font-bold rounded-lg border text-center transition-colors cursor-pointer ${
                   activeImageTab === 'fabric'
-                    ? 'border-[#ccff00] text-[#ccff00] bg-[#1b202a]'
-                    : 'border-[#232934] text-slate-400 hover:text-white'
+                    ? 'border-[#D62328] text-white bg-[#D62328]'
+                    : 'border-slate-200 bg-white text-slate-600 hover:text-[#0B1B3B]'
                 }`}
               >
                 Macro Fabric Detail
@@ -127,19 +132,19 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
             </div>
           )}
 
-          {/* Quick Technical Fabric Callout */}
-          <div className="mt-6 pt-4 border-t border-[#1b1f28] space-y-2 text-xs text-slate-400">
-            <div className="flex justify-between font-mono">
-              <span className="text-slate-400">Garment Weight:</span>
-              <span className="text-white tabular-nums">{product.weightGsm} GSM (Ultra-Light)</span>
+          {/* Product Overview Details */}
+          <div className="mt-6 pt-4 border-t border-slate-200 space-y-2 text-xs text-slate-600">
+            <div className="flex justify-between gap-3">
+              <span>Category:</span>
+              <span className="text-[#0B1B3B] font-semibold text-right">{product.category}</span>
             </div>
-            <div className="flex justify-between font-mono">
-              <span className="text-slate-400">Seam Technology:</span>
-              <span className="text-white">{product.fabricSpecs.seamType}</span>
+            <div className="flex justify-between gap-3">
+              <span>Material:</span>
+              <span className="text-[#0B1B3B] font-semibold text-right">{product.fabricSpecs.composition}</span>
             </div>
-            <div className="flex justify-between font-mono">
-              <span className="text-slate-400">Air Permeability:</span>
-              <span className="text-white">{product.fabricSpecs.breathabilityRating}</span>
+            <div className="flex justify-between font-mono gap-3">
+              <span>SKU:</span>
+              <span className="text-[#0B1B3B] font-semibold">{product.skuCode}</span>
             </div>
           </div>
         </div>
@@ -148,42 +153,38 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
         <div className="md:w-1/2 p-6 md:p-8 flex flex-col justify-between">
           <div>
             {/* Unboxed category line */}
-            <div className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-400 font-medium mb-1.5">
-              <span>{product.discipline}</span>
-              <span aria-hidden="true" className="text-slate-600">·</span>
-              <span>{product.category}</span>
-              <span aria-hidden="true" className="text-slate-600">·</span>
-              <span className="text-[#ccff00] font-mono">Lab Verified Specimen</span>
+            <div className="flex items-center gap-2 text-xs uppercase tracking-wider text-slate-500 font-semibold mb-1.5">
+              <span className="text-[#D62328] font-bold">{product.category}</span>
             </div>
 
-            <h2 className="text-2xl md:text-3xl font-bold tracking-tight text-white uppercase">
+            <h2 className="text-2xl md:text-3xl font-extrabold tracking-tight text-[#0B1B3B] uppercase">
               {product.title}
             </h2>
 
             {/* Price Line & Global Availability */}
             <div className="flex flex-wrap items-center justify-between gap-2 mt-2 mb-4">
               <div className="flex items-baseline gap-3">
-                <span className="text-2xl font-bold font-mono text-white tabular-nums">
+                <span className="text-2xl font-extrabold font-mono text-[#0B1B3B] tabular-nums">
                   ${product.price}
                 </span>
                 {product.compareAtPrice && (
-                  <span className="text-sm font-mono text-slate-500 line-through tabular-nums">
+                  <span className="text-sm font-mono text-slate-400 line-through tabular-nums">
                     ${product.compareAtPrice}
                   </span>
                 )}
-                <span className="text-xs text-slate-400 font-mono">
-                  USD (Excl. Tax)
+                <span className="text-xs text-slate-500 font-mono">
+                  USD
                 </span>
               </div>
 
               {/* Overall Live Stock Status */}
               <div
-                className={`px-2.5 py-1 text-[11px] font-mono font-bold uppercase border flex items-center gap-1.5 ${
+                className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-bold uppercase border flex items-center gap-1.5 ${
                   totalStock <= 0
-                    ? 'bg-rose-950/70 text-rose-300 border-rose-600/50'
+                    ? 'bg-red-50 text-[#D62328] border-red-200'
                     : totalStock <= floor
-                    ? 'bg-amber-950/70 text-amber-300 border-amber-500/50'
-                    : 'bg-[#152211] text-[#ccff00] border-[#ccff00]/40'
+                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
                 }`}
               >
                 {totalStock <= 0 ? (
@@ -205,15 +206,15 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               </div>
             </div>
 
-            <p className="text-sm text-slate-300 leading-relaxed mb-5">
+            <p className="text-sm text-slate-600 leading-relaxed mb-5">
               {product.description}
             </p>
 
             {/* Colorway Selection */}
             <div className="mb-5">
               <div className="flex items-center justify-between text-xs mb-2">
-                <span className="text-slate-400 uppercase font-medium">Color Variant:</span>
-                <span className="text-white font-medium">{selectedColor}</span>
+                <span className="text-slate-500 uppercase font-semibold">Color Variant:</span>
+                <span className="text-[#0B1B3B] font-bold">{selectedColor}</span>
               </div>
               <div className="flex flex-wrap gap-2">
                 {product.colors.map((color) => {
@@ -223,14 +224,14 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                       key={color.name}
                       type="button"
                       onClick={() => setSelectedColor(color.name)}
-                      className={`flex items-center gap-2 px-3 py-1.5 border text-xs font-medium transition-all cursor-pointer ${
+                      className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
                         isSelected
-                          ? 'border-[#ccff00] text-white bg-[#1a1f29]'
-                          : 'border-[#262c37] text-slate-400 hover:text-white'
+                          ? 'border-[#0B1B3B] text-white bg-[#0B1B3B]'
+                          : 'border-slate-200 text-slate-700 bg-[#F6F8FC] hover:border-[#0B1B3B]'
                       }`}
                     >
                       <span
-                        className="w-3 h-3 rounded-full border border-white/25"
+                        className="w-3 h-3 rounded-full border border-slate-300"
                         style={{ backgroundColor: color.hex }}
                       />
                       <span>{color.name}</span>
@@ -244,20 +245,20 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
             <div className="mb-5">
               <div className="flex items-center justify-between text-xs mb-2">
                 <div className="flex items-center gap-2">
-                  <span className="text-slate-400 uppercase font-medium">
+                  <span className="text-slate-500 uppercase font-semibold">
                     Size (Live Stock):
                   </span>
-                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 bg-[#161a23] border border-[#252c3b] text-[#ccff00]">
+                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#F6F8FC] border border-slate-200 text-[#0B1B3B] font-semibold">
                     {getSizingTypePreset(inferSizingTypeFromProduct(product)).shortLabel}
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={onOpenFitGuide}
-                  className="text-[#ccff00] hover:underline flex items-center gap-1 font-medium cursor-pointer"
+                  className="text-[#D62328] hover:underline flex items-center gap-1 font-semibold cursor-pointer"
                 >
                   <Ruler className="w-3 h-3" />
-                  <span>Size &amp; Compression Guide</span>
+                  <span>Size &amp; Fit Guide</span>
                 </button>
               </div>
 
@@ -273,12 +274,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                       type="button"
                       disabled={sizeOut}
                       onClick={() => handleSizeSelect(size)}
-                      className={`py-2 px-1 flex flex-col items-center justify-center font-mono transition-all ${
+                      className={`py-2 px-1 rounded-lg flex flex-col items-center justify-center font-mono transition-all ${
                         sizeOut
-                          ? 'bg-[#0e1015] text-slate-600 border border-[#1a1e26] cursor-not-allowed'
+                          ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                           : isSelected
-                          ? 'bg-[#ccff00] text-black border-2 border-[#ccff00] cursor-pointer'
-                          : 'bg-[#14171f] text-slate-200 border border-[#232934] hover:border-slate-400 cursor-pointer'
+                          ? 'bg-[#0B1B3B] text-white border-2 border-[#D62328] cursor-pointer'
+                          : 'bg-[#F6F8FC] text-[#0B1B3B] border border-slate-200 hover:border-[#0B1B3B] cursor-pointer'
                       }`}
                     >
                       <span className={`text-xs font-bold uppercase ${sizeOut ? 'line-through' : ''}`}>
@@ -287,12 +288,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                       <span
                         className={`text-[10px] tabular-nums mt-0.5 ${
                           sizeOut
-                            ? 'text-rose-400/80'
+                            ? 'text-red-400'
                             : isSelected
-                            ? 'text-black/80 font-bold'
+                            ? 'text-[#FF6B6E] font-bold'
                             : sizeStock <= 3
-                            ? 'text-amber-300'
-                            : 'text-slate-400'
+                            ? 'text-amber-600'
+                            : 'text-slate-500'
                         }`}
                       >
                         {sizeOut ? 'Out' : `${sizeStock} avail`}
@@ -305,17 +306,17 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               {/* Selected size stock confirmation */}
               <div className="mt-2 text-[11px] font-mono">
                 {isSizeOut ? (
-                  <span className="text-rose-400 flex items-center gap-1">
+                  <span className="text-[#D62328] flex items-center gap-1">
                     <XCircle className="w-3.5 h-3.5" />
                     Size {selectedSize} is currently out of stock. Select another available size.
                   </span>
                 ) : isSizeLow ? (
-                  <span className="text-amber-300 flex items-center gap-1">
+                  <span className="text-amber-700 flex items-center gap-1">
                     <AlertCircle className="w-3.5 h-3.5" />
                     Low stock in Size {selectedSize} — only {selectedSizeStock} units remaining.
                   </span>
                 ) : (
-                  <span className="text-[#ccff00] flex items-center gap-1">
+                  <span className="text-emerald-700 flex items-center gap-1 font-semibold">
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     Size {selectedSize} in stock ({selectedSizeStock} units ready for dispatch).
                   </span>
@@ -323,34 +324,34 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               </div>
             </div>
 
-            {/* Athlete Fit Notes */}
-            <div className="p-3 bg-[#12151b] border border-[#1e232e] mb-5 text-xs text-slate-300">
-              <span className="font-semibold text-white block mb-0.5">Ergonomic Fit Directive:</span>
-              <p className="text-slate-400">{product.athleteFitNotes}</p>
+            {/* Fit Notes */}
+            <div className="p-3 bg-[#F6F8FC] border border-slate-200 rounded-xl mb-5 text-xs text-slate-600">
+              <span className="font-bold text-[#0B1B3B] block mb-0.5">Fit &amp; Sizing Notes:</span>
+              <p>{product.athleteFitNotes}</p>
             </div>
           </div>
 
           {/* Action Module: Quantity & Add to Cart */}
-          <div className="pt-4 border-t border-[#1e232e]">
-            <div className="flex items-center gap-3 mb-3">
+          <div className="pt-4 border-t border-slate-200 space-y-3">
+            <div className="flex items-center gap-3">
               {/* Quantity Stepper */}
-              <div className="flex items-center border border-[#262c37] bg-[#14171f]">
+              <div className="flex items-center border border-slate-200 bg-[#F6F8FC] rounded-lg">
                 <button
                   type="button"
                   disabled={isSizeOut || quantity <= 1}
                   onClick={() => setQuantity(Math.max(1, quantity - 1))}
-                  className="px-3 py-2 text-slate-400 hover:text-white font-mono text-sm disabled:opacity-30 cursor-pointer"
+                  className="px-3 py-2 text-[#0B1B3B] font-mono text-sm disabled:opacity-30 cursor-pointer"
                 >
                   -
                 </button>
-                <span className="px-3 py-2 text-xs font-mono text-white font-bold tabular-nums">
+                <span className="px-3 py-2 text-xs font-mono text-[#0B1B3B] font-bold tabular-nums">
                   {isSizeOut ? 0 : quantity}
                 </span>
                 <button
                   type="button"
                   disabled={isSizeOut || quantity >= selectedSizeStock}
                   onClick={() => setQuantity(Math.min(selectedSizeStock, quantity + 1))}
-                  className="px-3 py-2 text-slate-400 hover:text-white font-mono text-sm disabled:opacity-30 cursor-pointer"
+                  className="px-3 py-2 text-[#0B1B3B] font-mono text-sm disabled:opacity-30 cursor-pointer"
                 >
                   +
                 </button>
@@ -361,10 +362,10 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 type="button"
                 disabled={isSizeOut}
                 onClick={handleAdd}
-                className={`flex-1 py-3 px-6 font-bold uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-2 ${
+                className={`flex-1 py-3 px-6 rounded-lg font-bold uppercase tracking-wider text-xs transition-all flex items-center justify-center gap-2 ${
                   isSizeOut
-                    ? 'bg-[#1a1f28] text-slate-400 border border-[#293141] cursor-not-allowed'
-                    : 'bg-[#ccff00] hover:bg-[#b8e600] active:scale-[0.99] text-black cursor-pointer'
+                    ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                    : 'bg-[#D62328] hover:bg-[#B31B20] active:scale-[0.99] text-white cursor-pointer'
                 }`}
               >
                 {isSizeOut ? (
@@ -383,12 +384,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
             </div>
 
             {/* Express dispatch & guarantee footnote */}
-            <div className="flex items-center justify-between text-[11px] text-slate-400 pt-2 font-mono">
+            <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 font-mono">
               <span className="flex items-center gap-1">
-                <Truck className="w-3.5 h-3.5 text-slate-400" />
-                <span>Priority courier dispatch within 4h</span>
+                <Truck className="w-3.5 h-3.5 text-[#0B1B3B]" />
+                <span>Express priority dispatch available</span>
               </span>
-              <span className="tabular-nums text-slate-400">
+              <span className="tabular-nums">
                 {selectedSize}: {selectedSizeStock} avail · Total: {totalStock}
               </span>
             </div>

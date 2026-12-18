@@ -6,7 +6,7 @@ import {
   OrderStatus,
   Product,
   CartItem,
-  ShopifyConfig,
+  StoreCommerceConfig,
   StockAlarm,
   StockAlarmType,
   SyncLogEntry,
@@ -14,19 +14,19 @@ import {
   ConfirmedOrder,
   SessionAccount,
   CustomerOrderRecord,
+  StorefrontCategory,
+  normalizeProductCategory,
 } from './types/store';
 import {
-  DEFAULT_SHOPIFY_CONFIG,
-  INITIAL_SYNC_LOGS,
-  syncCatalogFromShopify,
-  getShopifyConfig,
-} from './services/shopify';
+  DEFAULT_COMMERCE_CONFIG,
+  INITIAL_COMMERCE_LOGS,
+  getLocalCommerceConfig,
+  saveLocalCommerceConfig,
+  appendCommerceLog,
+} from './services/ecommerce';
 import {
-  FirestorePromotion,
-  INITIAL_PROMOTIONS,
   checkIsUserAdmin,
   subscribeToProducts,
-  subscribeToPromotions,
   seedDatabaseIfEmptyAsAdmin,
   createProductInFirestore,
   updateProductStockInFirestore,
@@ -40,8 +40,8 @@ import {
   deleteStockAlarmInFirestore,
   subscribeToAllOrdersForAdmin,
   dispatchOrderFromAdminInFirestore,
-  subscribeToShopifyIntegration,
-  saveShopifyConfigInFirestore,
+  subscribeToCommerceConfig,
+  saveCommerceConfigInFirestore,
   subscribeToSyncLogs,
   appendSyncLogInFirestore,
   createOrderInFirestore,
@@ -58,7 +58,8 @@ import {
   fetchOperationsSnapshot,
   fetchPublicStoreOverlay,
   logoutSession,
-  saveShopifyConfigOnServerApi,
+  runCommerceAuditOnServerApi,
+  saveCommerceConfigOnServerApi,
   sendStockAlarmOnServerApi,
   updateProductVariantsOnServerApi,
 } from './services/authApi';
@@ -67,22 +68,21 @@ import { hasAnyOpsPermission, hasOpsPermission } from './utils/permissions';
 import { INITIAL_PRODUCTS } from './data/products';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
-import { PromotionsSlider } from './components/PromotionsSlider';
 import { ProductGrid } from './components/ProductGrid';
 import { ProductDetailModal } from './components/ProductDetailModal';
 import { CartDrawer } from './components/CartDrawer';
 import { CustomCheckoutModal } from './components/CustomCheckoutModal';
 import { AuthModal } from './components/AuthModal';
 import { AdminPanelModal } from './components/AdminPanelModal';
-import { FabricTechnologySection } from './components/FabricTechnologySection';
 import { AthleteFitGuideModal } from './components/AthleteFitGuideModal';
 import { OrderTrackerModal } from './components/OrderTrackerModal';
 import { CustomerProfileOrdersModal } from './components/CustomerProfileOrdersModal';
+import { AboutPage } from './components/AboutPage';
+import { WhatsAppLiveChat } from './components/WhatsAppLiveChat';
 import { Footer } from './components/Footer';
-import { Flame, Truck, LogIn, Zap, User as UserIcon } from 'lucide-react';
+import { Zap } from 'lucide-react';
 
 const CART_STORAGE_KEY = 'offside_apparel_cart';
-const DISCOUNT_CODE_KEY = 'offside_discount_code';
 
 export default function App() {
   const [baseProducts, setBaseProducts] = useState<Product[]>(INITIAL_PRODUCTS);
@@ -92,10 +92,11 @@ export default function App() {
     deletedProductIds: [],
   });
 
-  const [promotions, setPromotions] = useState<FirestorePromotion[]>(INITIAL_PROMOTIONS);
-  const [shopifyConfig, setShopifyConfig] = useState<ShopifyConfig>(DEFAULT_SHOPIFY_CONFIG);
-  const [serverShopifyConfig, setServerShopifyConfig] = useState<ShopifyConfig | null>(null);
-  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>(INITIAL_SYNC_LOGS);
+  const [commerceConfig, setCommerceConfig] = useState<StoreCommerceConfig>(() =>
+    getLocalCommerceConfig()
+  );
+  const [serverCommerceConfig, setServerCommerceConfig] = useState<StoreCommerceConfig | null>(null);
+  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>(INITIAL_COMMERCE_LOGS);
   const [serverSyncLogs, setServerSyncLogs] = useState<SyncLogEntry[]>([]);
   const [firestoreAdminOrders, setFirestoreAdminOrders] = useState<CustomerOrderRecord[]>([]);
   const [serverAdminOrders, setServerAdminOrders] = useState<CustomerOrderRecord[]>([]);
@@ -128,17 +129,11 @@ export default function App() {
     }
   });
 
-  // Discount Code State
-  const [discountCode, setDiscountCode] = useState<string>(() => {
-    return localStorage.getItem(DISCOUNT_CODE_KEY) || '';
-  });
-  const [discountPercentage, setDiscountPercentage] = useState<number>(() => {
-    const code = (localStorage.getItem(DISCOUNT_CODE_KEY) || '').toUpperCase();
-    if (code === 'OLYMPIC20') return 20;
-    if (code === 'SQUADPRO') return 25;
-    if (['PRO15', 'OLYMPIC', 'ATHLETE2026', 'PROATHLETE15'].includes(code)) return 15;
-    return 0;
-  });
+  // Navigation & Category Filter State
+  const [activeView, setActiveView] = useState<'store' | 'about'>('store');
+  const [selectedCategory, setSelectedCategory] = useState<'All' | StorefrontCategory>('All');
+  const [isWhatsAppOpen, setIsWhatsAppOpen] = useState(false);
+  const [whatsAppTopic, setWhatsAppTopic] = useState<string>('Offside Apparell');
 
   // Modals & Drawers
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
@@ -153,24 +148,23 @@ export default function App() {
   const [trackingOrderNumber, setTrackingOrderNumber] = useState('OF-849102');
   const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
 
-  // Merge Firestore/initial catalog with persistent server overlay
+  // Merge Firestore/initial catalog with persistent server overlay and enforce 4 categories
   const products = useMemo<Product[]>(() => {
     const deletedSet = new Set(storeOverlay.deletedProductIds);
     const mergedBase = baseProducts
       .filter((p) => !deletedSet.has(p.id))
       .map((p) => {
         const patch = storeOverlay.productPatches[p.id];
-        if (!patch) return p;
-        const sizes = patch.sizes ?? p.sizes;
-        const stockBySize = patch.stockBySize ?? p.stockBySize;
+        const combined = patch ? { ...p, ...patch } : p;
+        const sizes = combined.sizes;
+        const stockBySize = combined.stockBySize;
         const totalQty = stockBySize
           ? getTotalFromStockMap(sizes, stockBySize)
-          : p.inventoryQuantity;
+          : combined.inventoryQuantity;
         return {
-          ...p,
-          ...patch,
+          ...combined,
+          category: normalizeProductCategory(combined.category),
           sizes,
           stockBySize,
           inventoryQuantity: totalQty,
@@ -178,7 +172,12 @@ export default function App() {
         };
       });
 
-    const createdVisible = storeOverlay.createdProducts.filter((p) => !deletedSet.has(p.id));
+    const createdVisible = storeOverlay.createdProducts
+      .filter((p) => !deletedSet.has(p.id))
+      .map((p) => ({
+        ...p,
+        category: normalizeProductCategory(p.category),
+      }));
     return [...createdVisible, ...mergedBase];
   }, [baseProducts, storeOverlay]);
 
@@ -196,10 +195,11 @@ export default function App() {
     return Array.from(map.values()).sort((a, b) => b.createdAtMillis - a.createdAtMillis);
   }, [firestoreAlarms, serverAlarms]);
 
-  const activeShopifyConfig = serverShopifyConfig || shopifyConfig;
+  const activeCommerceConfig =
+    serverCommerceConfig || storeOverlay.commerceConfig || commerceConfig;
   const activeSyncLogs = useMemo(() => {
     const list = [...serverSyncLogs, ...syncLogs];
-    return list.length > 0 ? list.slice(0, 40) : INITIAL_SYNC_LOGS;
+    return list.length > 0 ? list.slice(0, 40) : INITIAL_COMMERCE_LOGS;
   }, [serverSyncLogs, syncLogs]);
 
   // Persist cart to localStorage
@@ -213,9 +213,48 @@ export default function App() {
 
   // Fetch public catalog overlay from Express server
   useEffect(() => {
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     fetchPublicStoreOverlay()
-      .then((overlay) => setStoreOverlay(overlay))
+      .then((overlay) => {
+        if (cancelled) return;
+        setStoreOverlay(overlay);
+        if (
+          overlay.wooConfigured &&
+          (!overlay.wooLinkedProductIds || overlay.wooLinkedProductIds.length === 0)
+        ) {
+          retryTimer = setTimeout(() => {
+            fetchPublicStoreOverlay()
+              .then((fresh) => {
+                if (!cancelled) setStoreOverlay(fresh);
+              })
+              .catch(() => undefined);
+          }, 3500);
+        }
+      })
       .catch((err) => console.warn('Could not load store overlay:', err));
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, []);
+
+  // Detect Paynow Web returnUrl redirect (?paynow_ref=PN-...)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const ref = params.get('paynow_ref');
+      if (ref && /^PN-[A-Za-z0-9_-]{4,64}$/.test(ref)) {
+        params.delete('paynow_ref');
+        const nextQs = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+        setToastMessage(`Returned from Paynow checkout (${ref}). Return to your open checkout tab or check Order History.`);
+        setTimeout(() => setToastMessage(null), 6000);
+      }
+    } catch {
+      // Ignore invalid URLSearchParams
+    }
   }, []);
 
   // Refresh server operations snapshot for Superuser / Staff
@@ -224,7 +263,7 @@ export default function App() {
       const snap = await fetchOperationsSnapshot(token);
       setServerAdminOrders(snap.orders || []);
       setServerAlarms(snap.stockAlarms || []);
-      if (snap.shopifyConfig) setServerShopifyConfig(snap.shopifyConfig);
+      if (snap.commerceConfig) setServerCommerceConfig(snap.commerceConfig);
       setServerSyncLogs(snap.syncLogs || []);
     } catch (err) {
       console.warn('Operations snapshot refresh failed:', err);
@@ -235,7 +274,7 @@ export default function App() {
     if (!isCustomOpsUser || !authToken) {
       setServerAdminOrders([]);
       setServerAlarms([]);
-      setServerShopifyConfig(null);
+      setServerCommerceConfig(null);
       setServerSyncLogs([]);
       return;
     }
@@ -264,32 +303,29 @@ export default function App() {
     return () => unsubAuth();
   }, []);
 
-  // Subscribe to public Storefront Products and Promotions collections in Firestore
+  // Subscribe to public Storefront Products collection in Firestore
   useEffect(() => {
     const unsubProducts = subscribeToProducts((dbProducts) => {
       setBaseProducts(dbProducts);
     });
-    const unsubPromos = subscribeToPromotions((dbPromos) => {
-      setPromotions(dbPromos);
-    });
     return () => {
       unsubProducts();
-      unsubPromos();
     };
   }, []);
 
   // Subscribe to Firestore Admin-only streams when Firebase Admin is signed in
   useEffect(() => {
     if (!isFirebaseAdmin) {
-      setShopifyConfig(DEFAULT_SHOPIFY_CONFIG);
-      setSyncLogs(INITIAL_SYNC_LOGS);
+      setCommerceConfig(getLocalCommerceConfig());
+      setSyncLogs(INITIAL_COMMERCE_LOGS);
       setFirestoreAdminOrders([]);
       setFirestoreAlarms([]);
       return;
     }
 
-    const unsubIntegration = subscribeToShopifyIntegration((cfg) => {
-      setShopifyConfig(cfg);
+    const unsubCommerce = subscribeToCommerceConfig((cfg) => {
+      setCommerceConfig(cfg);
+      saveLocalCommerceConfig(cfg);
     });
     const unsubLogs = subscribeToSyncLogs((logs) => {
       if (logs.length > 0) setSyncLogs(logs);
@@ -302,7 +338,7 @@ export default function App() {
     });
 
     return () => {
-      unsubIntegration();
+      unsubCommerce();
       unsubLogs();
       unsubAlarms();
       unsubOrders();
@@ -421,32 +457,6 @@ export default function App() {
     setCart((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const handleApplyDiscount = (code: string): { success: boolean; message: string } => {
-    const cleanCode = code.trim().toUpperCase();
-    if (cleanCode === 'OLYMPIC20') {
-      setDiscountCode(cleanCode);
-      setDiscountPercentage(20);
-      localStorage.setItem(DISCOUNT_CODE_KEY, cleanCode);
-      showToast('Special Applied: 20% Off AeroCarbon Series');
-      return { success: true, message: '20% Olympic Series Privilege Applied' };
-    }
-    if (cleanCode === 'SQUADPRO') {
-      setDiscountCode(cleanCode);
-      setDiscountPercentage(25);
-      localStorage.setItem(DISCOUNT_CODE_KEY, cleanCode);
-      showToast('Special Applied: 25% Squad Bundle Privilege');
-      return { success: true, message: '25% Squad Bundle Privilege Applied' };
-    }
-    if (['PRO15', 'OLYMPIC', 'ATHLETE2026', 'PROATHLETE15'].includes(cleanCode)) {
-      setDiscountCode(cleanCode);
-      setDiscountPercentage(15);
-      localStorage.setItem(DISCOUNT_CODE_KEY, cleanCode);
-      showToast('15% Pro Athlete Privilege applied');
-      return { success: true, message: '15% Pro Athlete Privilege Applied' };
-    }
-    return { success: false, message: 'Invalid code. Use "OLYMPIC20" or "PRO15".' };
-  };
-
   // Operations Actions (Server API for Superuser/Staff + Firestore when Google Admin active)
   const handleBatchRestock = async (incrementAmount: number = 20) => {
     let count = 0;
@@ -481,7 +491,7 @@ export default function App() {
   };
 
   const handleCreateProduct = async (
-    newProductData: Omit<Product, 'id' | 'shopifyId' | 'handle'>
+    newProductData: Omit<Product, 'id' | 'skuCode' | 'handle'>
   ) => {
     if (isCustomOpsUser && authToken) {
       const res = await createProductOnServerApi(authToken, newProductData);
@@ -604,49 +614,76 @@ export default function App() {
     showToast('Product removed from catalog');
   };
 
-  const handleTriggerSync = async () => {
+  const handleRunCatalogAudit = async (): Promise<{
+    auditedCount: number;
+    alertsTriggered: number;
+    message: string;
+  }> => {
     try {
-      const res = await syncCatalogFromShopify(activeShopifyConfig);
-      const updatedCfg: ShopifyConfig = {
-        ...getShopifyConfig(),
+      if (isCustomOpsUser && authToken) {
+        const res = await runCommerceAuditOnServerApi(authToken, products);
+        if (res.overlay) setStoreOverlay(res.overlay);
+        if (res.commerceConfig) {
+          setServerCommerceConfig(res.commerceConfig);
+          setCommerceConfig(res.commerceConfig);
+          saveLocalCommerceConfig(res.commerceConfig);
+        }
+        await refreshServerOperations(authToken);
+        showToast(res.message);
+        return {
+          auditedCount: res.auditedCount,
+          alertsTriggered: res.alertsTriggered,
+          message: res.message,
+        };
+      }
+
+      const belowFloor = products.filter((p) => p.inventoryQuantity <= getProductFloor(p));
+      const updatedCfg: StoreCommerceConfig = {
+        ...activeCommerceConfig,
         syncStatus: 'synced',
-        lastSyncedAt: new Date().toISOString(),
+        lastAuditAt: new Date().toISOString(),
         itemsCount: products.length,
       };
-      if (isCustomOpsUser && authToken) {
-        await saveShopifyConfigOnServerApi(authToken, updatedCfg);
-        await appendSyncLogOnServerApi(
-          authToken,
-          'SHOPIFY_CATALOG_SYNC',
-          `Synchronized endpoint (${activeShopifyConfig.storeDomain}) with ${products.length} SKUs.`,
-          'success'
-        );
-        await refreshServerOperations(authToken);
-      }
+      saveLocalCommerceConfig(updatedCfg);
+      setCommerceConfig(updatedCfg);
+
       if (isFirebaseAdmin) {
-        await saveShopifyConfigInFirestore(updatedCfg);
+        await saveCommerceConfigInFirestore(updatedCfg);
         await appendSyncLogInFirestore({
-          event: 'SHOPIFY_FIRESTORE_SYNC',
-          details: `Synchronized Shopify endpoint (${shopifyConfig.storeDomain}) with ${products.length} Firestore SKUs.`,
-          status: 'success',
+          event: 'INTERNAL_CATALOG_AUDIT',
+          details: `Audited ${products.length} internal catalog SKUs (${belowFloor.length} floor/stockout alerts detected).`,
+          status: belowFloor.length > 0 ? 'warning' : 'success',
         });
       }
-      setShopifyConfig(updatedCfg);
-      showToast(`Storefront catalog synchronized (${res.products.length} SKUs)`);
+
+      const msg = `Catalog audit complete: ${products.length} SKUs verified, ${belowFloor.length} low-stock alerts.`;
+      appendCommerceLog({
+        event: 'INTERNAL_CATALOG_AUDIT',
+        details: msg,
+        status: belowFloor.length > 0 ? 'warning' : 'success',
+      });
+      showToast(msg);
+      return {
+        auditedCount: products.length,
+        alertsTriggered: belowFloor.length,
+        message: msg,
+      };
     } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Internal catalog audit failed.';
       console.error(e);
-      showToast('Synchronization completed');
+      showToast(msg);
+      return { auditedCount: products.length, alertsTriggered: 0, message: msg };
     }
   };
 
-  const handleTriggerWebhook = async (
-    type: 'inventory_reduced' | 'price_sync' | 'new_product',
+  const handleApplyInternalPromo = async (
+    type: 'stock_adjust' | 'flash_discount',
     productId?: string
   ) => {
     const target = products.find((p) => p.id === productId) || products[0];
     if (!target) return;
 
-    if (type === 'inventory_reduced') {
+    if (type === 'stock_adjust') {
       const nextQty = Math.max(0, target.inventoryQuantity - 1);
       if (isCustomOpsUser && authToken) {
         const firstSz = target.sizes[0] || 'M';
@@ -658,8 +695,8 @@ export default function App() {
         setStoreOverlay(res.overlay);
         await appendSyncLogOnServerApi(
           authToken,
-          'WEBHOOK: inventory_levels/connect',
-          `Shopify webhook decremented ${target.title} size ${firstSz}.`,
+          'INTERNAL_STOCK_ADJUSTMENT',
+          `Allocated 1 unit of ${target.title} (Size ${firstSz}) via internal commerce engine.`,
           'info'
         );
         await refreshServerOperations(authToken);
@@ -667,12 +704,13 @@ export default function App() {
       if (isFirebaseAdmin && !target.id.startsWith('offside-srv-')) {
         await updateProductStockInFirestore(target.id, nextQty, target);
         await appendSyncLogInFirestore({
-          event: 'WEBHOOK: inventory_levels/connect',
-          details: `Shopify webhook decremented ${target.title} to ${nextQty} units.`,
+          event: 'INTERNAL_STOCK_ADJUSTMENT',
+          details: `Allocated 1 unit of ${target.title} (${nextQty} remaining).`,
           status: 'info',
         });
       }
-    } else if (type === 'price_sync') {
+      showToast(`Allocated 1 unit of ${target.title}`);
+    } else if (type === 'flash_discount') {
       const newPrice = Math.max(1, Math.round(target.price * 0.95));
       if (isCustomOpsUser && authToken) {
         const res = await updateProductVariantsOnServerApi(authToken, target.id, target, {
@@ -682,8 +720,8 @@ export default function App() {
         setStoreOverlay(res.overlay);
         await appendSyncLogOnServerApi(
           authToken,
-          'WEBHOOK: products/update',
-          `Flash pricing sync applied to ${target.title} ($${newPrice}).`,
+          'INTERNAL_FLASH_DISCOUNT',
+          `5% promotional markdown applied to ${target.title} ($${newPrice}).`,
           'success'
         );
         await refreshServerOperations(authToken);
@@ -691,8 +729,8 @@ export default function App() {
       if (isFirebaseAdmin && !target.id.startsWith('offside-srv-')) {
         await applyFlashPriceSyncInFirestore(target.id, target.price);
       }
+      showToast(`Applied 5% markdown to ${target.title} ($${newPrice})`);
     }
-    showToast(`Webhook event executed: ${type}`);
   };
 
   // Process custom checkout (Server API for username/password accounts, Firestore for Google accounts)
@@ -700,8 +738,8 @@ export default function App() {
     if (sessionAccount && authToken) {
       const res = await createOrderOnServerApi(authToken, {
         items: cart,
-        customer,
-        discountPercentage,
+        customer: { ...customer, discountCode: '', discountPercentage: 0 },
+        discountPercentage: 0,
         currentProducts: products,
       });
       setStoreOverlay(res.overlay);
@@ -710,184 +748,200 @@ export default function App() {
       }
       return res.order;
     }
-    return await createOrderInFirestore(cart, customer, discountPercentage, products);
+    return await createOrderInFirestore(
+      cart,
+      { ...customer, discountCode: '', discountPercentage: 0 },
+      0,
+      products,
+      activeCommerceConfig
+    );
   };
 
   const totalCartItems = cart.reduce((acc, i) => acc + i.quantity, 0);
 
-  const scrollToPromotions = () => {
-    const el = document.getElementById('promotions-slider');
-    if (el) el.scrollIntoView({ behavior: 'smooth' });
+  const scrollToCollection = () => {
+    setTimeout(() => {
+      const el = document.getElementById('collection');
+      if (el) el.scrollIntoView({ behavior: 'smooth' });
+    }, 40);
   };
 
-  const scrollToCollection = () => {
-    const el = document.getElementById('collection');
-    if (el) el.scrollIntoView({ behavior: 'smooth' });
+  const handleSelectStorefrontCategory = (category: 'All' | StorefrontCategory) => {
+    setSelectedCategory(category);
+    setActiveView('store');
+    scrollToCollection();
+  };
+
+  const handleOpenAbout = () => {
+    setActiveView('about');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleGoHome = () => {
+    setSelectedCategory('All');
+    setActiveView('store');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleOpenWhatsAppWithTopic = (topic: string) => {
+    setWhatsAppTopic(topic);
+    setIsWhatsAppOpen(true);
   };
 
   return (
-    <div className="min-h-screen bg-[#0b0c0e] text-[#e5e7eb] flex flex-col font-sans selection:bg-[#ccff00] selection:text-black">
+    <div className="min-h-screen bg-white text-[#0B1B3B] flex flex-col font-sans selection:bg-[#D62328] selection:text-white">
       {/* Toast Alert */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#161a22] border border-[#ccff00] text-white px-4 py-3 shadow-2xl flex items-center gap-3 text-xs font-mono animate-in fade-in slide-in-from-bottom-3 duration-200">
-          <Zap className="w-4 h-4 text-[#ccff00] shrink-0" />
+        <div className="fixed bottom-6 left-6 z-50 bg-[#0B1B3B] border border-[#D62328] rounded-xl text-white px-4 py-3 shadow-2xl flex items-center gap-3 text-xs font-mono animate-in fade-in slide-in-from-bottom-3 duration-200">
+          <Zap className="w-4 h-4 text-[#FF6B6E] shrink-0" />
           <span>{toastMessage}</span>
-        </div>
-      )}
-
-      {/* Slim Dismissible Top Notification Bar (No public Admin Portal button) */}
-      {!bannerDismissed && (
-        <div className="bg-[#12151b] border-b border-[#1f242e] px-4 py-2 text-xs flex items-center justify-between text-slate-300">
-          <div className="max-w-7xl mx-auto flex items-center justify-center gap-3 w-full">
-            <span className="hidden sm:inline text-[#ccff00] font-mono text-[11px] font-semibold">
-              COMPETITION SPECIAL
-            </span>
-            <span className="hidden sm:inline text-slate-700">·</span>
-            <span className="text-white font-medium">
-              Use code <span className="font-mono text-[#ccff00] font-bold">OLYMPIC20</span> for 20% off Race Tops
-            </span>
-            <span className="hidden md:inline text-slate-700">·</span>
-            <button
-              onClick={scrollToPromotions}
-              className="text-xs text-slate-300 hover:text-[#ccff00] font-mono inline-flex items-center gap-1 transition-colors cursor-pointer"
-            >
-              <Flame className="w-3.5 h-3.5 text-[#ccff00]" />
-              <span>View All Specials</span>
-            </button>
-            <span className="hidden md:inline text-slate-700">·</span>
-            <button
-              onClick={() => setIsOrderTrackerOpen(true)}
-              className="text-xs text-slate-300 hover:text-white font-mono inline-flex items-center gap-1 transition-colors cursor-pointer"
-            >
-              <Truck className="w-3 h-3 text-slate-400" />
-              <span>Track Shipment</span>
-            </button>
-            <span className="hidden md:inline text-slate-700">·</span>
-            <button
-              onClick={() => setIsOrderHistoryOpen(true)}
-              className="text-xs text-slate-300 hover:text-white font-mono inline-flex items-center gap-1 transition-colors cursor-pointer"
-            >
-              <UserIcon className="w-3 h-3 text-[#ccff00]" />
-              <span>Order History</span>
-            </button>
-            {!sessionAccount && !currentUser && (
-              <>
-                <span className="hidden md:inline text-slate-700">·</span>
-                <button
-                  onClick={() => handleOpenLogin('login')}
-                  className="text-xs text-slate-300 hover:text-white font-mono inline-flex items-center gap-1 transition-colors cursor-pointer"
-                >
-                  <LogIn className="w-3 h-3 text-[#ccff00]" />
-                  <span>Login / Sign Up</span>
-                </button>
-              </>
-            )}
-          </div>
-          <button
-            onClick={() => setBannerDismissed(true)}
-            aria-label="Dismiss banner"
-            className="text-slate-500 hover:text-white text-xs px-2 cursor-pointer"
-          >
-            ✕
-          </button>
         </div>
       )}
 
       {/* Navigation */}
       <Navbar
         cartCount={totalCartItems}
+        activeView={activeView}
+        selectedCategory={selectedCategory}
+        onSelectCategory={handleSelectStorefrontCategory}
+        onSelectAbout={handleOpenAbout}
+        onGoHome={handleGoHome}
         onOpenCart={() => setIsCartOpen(true)}
         onOpenLogin={handleOpenLogin}
         onOpenOperations={() => {
           if (canAccessOperations) setIsAdminPanelOpen(true);
         }}
         onLogoutAll={handleLogoutAll}
-        onOpenFitGuide={() => setIsFitGuideOpen(true)}
-        onOpenOrderTracker={() => setIsOrderTrackerOpen(true)}
         onOpenOrderHistory={() => setIsOrderHistoryOpen(true)}
-        onOpenSpecials={scrollToPromotions}
         canAccessOperations={canAccessOperations}
         sessionAccount={sessionAccount}
         currentUser={currentUser}
         searchQuery={catalogSearchQuery}
-        onSearchChange={setCatalogSearchQuery}
-        onSearchSubmit={scrollToCollection}
+        onSearchChange={(q) => {
+          setCatalogSearchQuery(q);
+          if (q.trim() && activeView !== 'store') {
+            setActiveView('store');
+          }
+        }}
+        onSearchSubmit={() => {
+          setActiveView('store');
+          scrollToCollection();
+        }}
       />
 
       {/* Main Content */}
       <main className="flex-1">
-        <Hero
-          onExploreClick={scrollToCollection}
-          onViewSpecials={scrollToPromotions}
-        />
+        {activeView === 'about' ? (
+          <AboutPage
+            onSelectCategory={(cat) => handleSelectStorefrontCategory(cat)}
+            onBackToStore={handleGoHome}
+            onOpenWhatsAppChat={handleOpenWhatsAppWithTopic}
+          />
+        ) : (
+          <>
+            <Hero
+              onExploreClick={scrollToCollection}
+              onOpenAbout={handleOpenAbout}
+              products={products}
+              onSelectProduct={(product) => setSelectedProduct(product)}
+              onQuickAdd={handleQuickAdd}
+            />
 
-        <PromotionsSlider
-          promotions={promotions}
-          onApplyPromoCode={handleApplyDiscount}
-          onExploreCategory={() => scrollToCollection()}
-        />
+            <ProductGrid
+              products={products}
+              selectedCategory={selectedCategory}
+              onSelectCategory={setSelectedCategory}
+              onSelectProduct={(product) => setSelectedProduct(product)}
+              onQuickAdd={handleQuickAdd}
+              searchQuery={catalogSearchQuery}
+              onClearSearch={() => setCatalogSearchQuery('')}
+            />
 
-        <ProductGrid
-          products={products}
-          onSelectProduct={(product) => setSelectedProduct(product)}
-          onQuickAdd={handleQuickAdd}
-          searchQuery={catalogSearchQuery}
-          onClearSearch={() => setCatalogSearchQuery('')}
-        />
+            <section id="disciplines" className="bg-white py-16 px-6 border-b border-slate-200">
+              <div className="max-w-7xl mx-auto">
+                <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
+                  <div>
+                    <span className="text-xs uppercase tracking-widest text-[#D62328] font-bold block mb-1.5">
+                      Our Four Brand Divisions
+                    </span>
+                    <h3 className="text-2xl sm:text-3xl font-extrabold uppercase text-[#0B1B3B] tracking-tight">
+                      Apparel Tailored to Every Audience
+                    </h3>
+                  </div>
+                  <p className="text-xs sm:text-sm text-slate-600 max-w-md">
+                    Each brand carries its own identity, audience, and commercial proposition—from matchday kits to industrial PPE, university lifestyle, and corporate uniforms.
+                  </p>
+                </div>
 
-        <FabricTechnologySection />
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectStorefrontCategory('Offside Sportswear')}
+                    className="p-5 bg-[#F6F8FC] hover:bg-slate-100 border border-slate-200 rounded-xl text-left transition-colors cursor-pointer"
+                  >
+                    <span className="text-xs font-mono font-bold text-[#D62328] uppercase block mb-1">
+                      01. Sportswear &amp; Teamwear
+                    </span>
+                    <h4 className="text-base font-bold text-[#0B1B3B] uppercase mb-2">
+                      Offside Sportswear
+                    </h4>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Customised sportswear, teamwear, and supporter merchandise built for clubs, academies, schools, teams, and supporters.
+                    </p>
+                  </button>
 
-        <section id="disciplines" className="bg-[#0b0c0e] py-16 px-6 border-b border-[#1b1f28]">
-          <div className="max-w-7xl mx-auto">
-            <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
-              <div>
-                <span className="text-xs uppercase tracking-widest text-[#ccff00] font-mono block mb-1">
-                  Discipline Specific Optimization
-                </span>
-                <h3 className="text-2xl sm:text-3xl font-bold uppercase text-white tracking-tight">
-                  Calibrated for Competition Formats
-                </h3>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectStorefrontCategory('Offside Industrial')}
+                    className="p-5 bg-[#F6F8FC] hover:bg-slate-100 border border-slate-200 rounded-xl text-left transition-colors cursor-pointer"
+                  >
+                    <span className="text-xs font-mono font-bold text-[#D62328] uppercase block mb-1">
+                      02. Workwear &amp; PPE
+                    </span>
+                    <h4 className="text-base font-bold text-[#0B1B3B] uppercase mb-2">
+                      Offside Industrial
+                    </h4>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Industrial workwear and protective clothing engineered for mining, construction, manufacturing, logistics, and security.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectStorefrontCategory('Makokoba University')}
+                    className="p-5 bg-[#F6F8FC] hover:bg-slate-100 border border-slate-200 rounded-xl text-left transition-colors cursor-pointer"
+                  >
+                    <span className="text-xs font-mono font-bold text-[#D62328] uppercase block mb-1">
+                      03. Campus &amp; Lifestyle
+                    </span>
+                    <h4 className="text-base font-bold text-[#0B1B3B] uppercase mb-2">
+                      Makokoba University
+                    </h4>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Institutional identity transformed into contemporary campus merchandise for students, alumni, staff, and supporters.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectStorefrontCategory('Sabeth Corporate Wear')}
+                    className="p-5 bg-[#F6F8FC] hover:bg-slate-100 border border-slate-200 rounded-xl text-left transition-colors cursor-pointer"
+                  >
+                    <span className="text-xs font-mono font-bold text-[#D62328] uppercase block mb-1">
+                      04. Corporate Uniforms
+                    </span>
+                    <h4 className="text-base font-bold text-[#0B1B3B] uppercase mb-2">
+                      Sabeth Corporate Wear
+                    </h4>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Customised corporate clothing and uniform solutions crafted for SMEs, corporates, financial institutions, and hospitality.
+                    </p>
+                  </button>
+                </div>
               </div>
-              <p className="text-xs text-slate-400 max-w-md">
-                Every discipline imposes unique biomechanical demands. Offside apparel targets specific muscle oscillation and thermal patterns.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="p-5 bg-[#0f1218] border border-[#1e232e]">
-                <span className="text-xs font-mono text-[#ccff00] uppercase block mb-1">01. Track & Field</span>
-                <h4 className="text-base font-bold text-white uppercase mb-2">Sprint Velocity</h4>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Sub-90g tops with zero flutter at velocities exceeding 35 km/h. Bonded hems eradicate collar friction.
-                </p>
-              </div>
-
-              <div className="p-5 bg-[#0f1218] border border-[#1e232e]">
-                <span className="text-xs font-mono text-[#ccff00] uppercase block mb-1">02. Pitch & Field</span>
-                <h4 className="text-base font-bold text-white uppercase mb-2">Multi-Directional</h4>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  High-tension kinetic shorts stabilizing groin, hip flexors, and hamstrings through aggressive cutting maneuvers.
-                </p>
-              </div>
-
-              <div className="p-5 bg-[#0f1218] border border-[#1e232e]">
-                <span className="text-xs font-mono text-[#ccff00] uppercase block mb-1">03. Endurance</span>
-                <h4 className="text-base font-bold text-white uppercase mb-2">Thermal Equilibrium</h4>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Australian 17.5µ Merino-Poly blends offering natural homeostasis over 2+ hour high-output marathon efforts.
-                </p>
-              </div>
-
-              <div className="p-5 bg-[#0f1218] border border-[#1e232e]">
-                <span className="text-xs font-mono text-[#ccff00] uppercase block mb-1">04. Post-Match</span>
-                <h4 className="text-base font-bold text-white uppercase mb-2">Recovery & Transit</h4>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  High-gauge architectural knits tailored for team flights, press conferences, and accelerated venous return.
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
+            </section>
+          </>
+        )}
       </main>
 
       {/* Modals & Slide-Overs */}
@@ -915,19 +969,18 @@ export default function App() {
           setIsCartOpen(false);
           setIsCheckoutOpen(true);
         }}
-        discountCode={discountCode}
-        discountPercentage={discountPercentage}
-        onApplyDiscount={handleApplyDiscount}
+        freeShippingThreshold={activeCommerceConfig.freeShippingThreshold}
       />
 
       <CustomCheckoutModal
         isOpen={isCheckoutOpen}
         onClose={() => setIsCheckoutOpen(false)}
         items={cart}
-        discountCode={discountCode}
-        discountPercentage={discountPercentage}
+        discountCode=""
+        discountPercentage={0}
         currentUser={currentUser}
         sessionAccount={sessionAccount}
+        authToken={authToken}
         onOpenLoginModal={(mode = 'login') => handleOpenLogin(mode)}
         onProcessOrder={handleProcessOrder}
         onOrderSuccess={() => {
@@ -937,6 +990,8 @@ export default function App() {
           setTrackingOrderNumber(orderNum);
           setIsOrderTrackerOpen(true);
         }}
+        commerceConfig={activeCommerceConfig}
+        currentProducts={products}
       />
 
       <AthleteFitGuideModal
@@ -977,7 +1032,7 @@ export default function App() {
         products={products}
         orders={combinedOrders}
         stockAlarms={combinedAlarms}
-        shopifyConfig={activeShopifyConfig}
+        commerceConfig={activeCommerceConfig}
         syncLogs={activeSyncLogs}
         onBatchRestock={handleBatchRestock}
         onCreateProduct={handleCreateProduct}
@@ -987,19 +1042,33 @@ export default function App() {
         onAcknowledgeAlarm={handleAcknowledgeAlarm}
         onDeleteAlarm={handleDeleteAlarm}
         onDispatchOrder={handleDispatchOrder}
-        onTriggerSync={handleTriggerSync}
-        onSaveShopifyConfig={async (cfg) => {
-          setShopifyConfig(cfg);
+        onRunCatalogAudit={handleRunCatalogAudit}
+        onSaveCommerceConfig={async (cfg) => {
+          setCommerceConfig(cfg);
+          saveLocalCommerceConfig(cfg);
           if (isCustomOpsUser && authToken) {
-            await saveShopifyConfigOnServerApi(authToken, cfg);
+            const res = await saveCommerceConfigOnServerApi(authToken, cfg);
+            setStoreOverlay(res.overlay);
+            setServerCommerceConfig(res.commerceConfig);
             await refreshServerOperations(authToken);
           }
           if (isFirebaseAdmin) {
-            await saveShopifyConfigInFirestore(cfg);
+            await saveCommerceConfigInFirestore(cfg);
           }
-          showToast('Integration configuration saved');
+          showToast('Internal e-commerce configuration saved');
         }}
-        onTriggerWebhook={handleTriggerWebhook}
+        onApplyInternalPromo={handleApplyInternalPromo}
+        onStoreOverlayUpdated={async (overlay) => {
+          if (overlay) {
+            setStoreOverlay(overlay);
+          } else {
+            const fresh = await fetchPublicStoreOverlay();
+            setStoreOverlay(fresh);
+          }
+          if (authToken) {
+            await refreshServerOperations(authToken);
+          }
+        }}
       />
 
       <CustomerProfileOrdersModal
@@ -1021,7 +1090,16 @@ export default function App() {
         onOpenLogin={() => handleOpenLogin('login')}
         onOpenOrderTracker={() => setIsOrderTrackerOpen(true)}
         onOpenOrderHistory={() => setIsOrderHistoryOpen(true)}
-        onOpenSpecials={scrollToPromotions}
+        onOpenAbout={handleOpenAbout}
+        onSelectCategory={handleSelectStorefrontCategory}
+      />
+
+      <WhatsAppLiveChat
+        isOpen={isWhatsAppOpen}
+        onToggle={() => setIsWhatsAppOpen((prev) => !prev)}
+        onClose={() => setIsWhatsAppOpen(false)}
+        selectedTopic={whatsAppTopic}
+        customerName={sessionAccount?.fullName || currentUser?.displayName || ''}
       />
     </div>
   );

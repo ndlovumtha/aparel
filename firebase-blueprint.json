@@ -5,9 +5,9 @@
       "description": "Minimalist high-performance athletic apparel SKU in the Offside catalog.",
       "type": "object",
       "properties": {
-        "shopifyId": {
+        "skuCode": {
           "type": "string",
-          "description": "Synchronized Shopify GraphQL product identifier.",
+          "description": "Internal Offside catalog SKU identifier.",
           "minLength": 1,
           "maxLength": 128
         },
@@ -86,7 +86,7 @@
         },
         "sizes": {
           "type": "array",
-          "description": "Available product sizes preset by sizingType (bounded up to 10 items)."
+          "description": "Available product sizes preset by sizingType (bounded up to 16 items)."
         },
         "colors": {
           "type": "array",
@@ -141,7 +141,7 @@
         }
       },
       "required": [
-        "shopifyId",
+        "skuCode",
         "title",
         "handle",
         "tagline",
@@ -265,7 +265,7 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_-]+$"
         },
-        "shopifyOrderRef": {
+        "orderRef": {
           "type": "string",
           "maxLength": 128
         },
@@ -283,7 +283,7 @@
         },
         "paymentMethod": {
           "type": "string",
-          "enum": ["card", "shopify_pay", "apple_pay"]
+          "enum": ["card", "offside_vault", "apple_pay", "paynow"]
         },
         "discountCode": {
           "type": "string",
@@ -346,7 +346,7 @@
       "required": [
         "orderNumber",
         "userId",
-        "shopifyOrderRef",
+        "orderRef",
         "date",
         "items",
         "shippingMethod",
@@ -457,7 +457,7 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_-]+$"
         },
-        "shopifyOrderRef": {
+        "orderRef": {
           "type": "string",
           "maxLength": 128
         },
@@ -513,7 +513,7 @@
       "required": [
         "orderNumber",
         "ownerId",
-        "shopifyOrderRef",
+        "orderRef",
         "currentStatus",
         "courier",
         "trackingNumber",
@@ -548,38 +548,42 @@
       },
       "required": ["email", "role", "createdAt"]
     },
-    "ShopifyIntegration": {
-      "title": "ShopifyIntegration",
-      "description": "Shopify headless integration configuration restricted to admins.",
+    "InternalCommerceConfig": {
+      "title": "InternalCommerceConfig",
+      "description": "Internal Offside e-commerce pricing, shipping, and stock engine configuration restricted to admins.",
       "type": "object",
       "properties": {
-        "storeDomain": {
+        "storeName": {
           "type": "string",
-          "minLength": 4,
-          "maxLength": 160
+          "minLength": 2,
+          "maxLength": 120
         },
-        "storefrontAccessToken": {
+        "currency": {
           "type": "string",
-          "maxLength": 200
+          "enum": ["USD", "EUR", "GBP"]
         },
-        "apiVersion": {
-          "type": "string",
-          "enum": ["2024-01", "2024-04"]
+        "taxRatePercent": {
+          "type": "number"
+        },
+        "expressShippingFee": {
+          "type": "number"
+        },
+        "standardShippingFee": {
+          "type": "number"
+        },
+        "freeShippingThreshold": {
+          "type": "number"
+        },
+        "autoDeductStock": {
+          "type": "boolean"
         },
         "syncStatus": {
           "type": "string",
           "enum": ["idle", "syncing", "synced", "error"]
         },
-        "lastSyncedAt": {
+        "lastAuditAt": {
           "type": "string",
           "maxLength": 64
-        },
-        "mode": {
-          "type": "string",
-          "enum": ["synced-cache", "live-shopify"]
-        },
-        "autoSync": {
-          "type": "boolean"
         },
         "itemsCount": {
           "type": "number"
@@ -590,11 +594,14 @@
         }
       },
       "required": [
-        "storeDomain",
-        "apiVersion",
+        "storeName",
+        "currency",
+        "taxRatePercent",
+        "expressShippingFee",
+        "standardShippingFee",
+        "freeShippingThreshold",
+        "autoDeductStock",
         "syncStatus",
-        "mode",
-        "autoSync",
         "itemsCount",
         "updatedAt"
       ]
@@ -727,8 +734,8 @@
       "description": "Authorized admin role registry."
     },
     "/integrations/{integrationId}": {
-      "schema": { "$ref": "#/entities/ShopifyIntegration" },
-      "description": "External Shopify integration configuration (admin-only)."
+      "schema": { "$ref": "#/entities/InternalCommerceConfig" },
+      "description": "Internal e-commerce storefront configuration (admin-only)."
     },
     "/syncLogs/{logId}": {
       "schema": { "$ref": "#/entities/SyncLog" },

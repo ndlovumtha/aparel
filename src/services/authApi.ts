@@ -6,16 +6,23 @@ import type {
   GarmentSize,
   OrderPrivateShippingInfo,
   OrderStatus,
+  PaynowConfigStatus,
+  PaynowInitResult,
+  PaynowPaymentMode,
+  PaynowStatusResult,
   Product,
   RightsProfileDefinition,
   SessionAccount,
   ShipmentTrackingRecord,
-  ShopifyConfig,
   StaffMemberSummary,
   StaffPermission,
   StockAlarm,
   StockAlarmType,
+  StoreCommerceConfig,
   SyncLogEntry,
+  WooCommerceStatus,
+  WooCommerceSyncSummary,
+  WooCommerceTestResult,
 } from '../types/store';
 
 export interface PublicStoreOverlay {
@@ -23,6 +30,8 @@ export interface PublicStoreOverlay {
   productPatches: Record<
     string,
     {
+      category?: Product['category'];
+      sizingType?: Product['sizingType'];
       sizes?: GarmentSize[];
       colors?: { name: string; hex: string }[];
       stockBySize?: Partial<Record<GarmentSize, number>>;
@@ -33,6 +42,11 @@ export interface PublicStoreOverlay {
     }
   >;
   deletedProductIds: string[];
+  commerceConfig?: StoreCommerceConfig;
+  wooLinkedProductIds?: string[];
+  wooConfigured?: boolean;
+  wooStoreHost?: string | null;
+  wooLastSyncAt?: string | null;
 }
 
 export interface BootstrapStatus {
@@ -187,7 +201,7 @@ export function fetchPublicStoreOverlay(): Promise<PublicStoreOverlay> {
 export function fetchOperationsSnapshot(token: string): Promise<{
   orders: CustomerOrderRecord[];
   stockAlarms: StockAlarm[];
-  shopifyConfig: ShopifyConfig | null;
+  commerceConfig: StoreCommerceConfig | null;
   syncLogs: SyncLogEntry[];
 }> {
   return apiJson('/api/store/operations', {}, token);
@@ -195,7 +209,7 @@ export function fetchOperationsSnapshot(token: string): Promise<{
 
 export function createProductOnServerApi(
   token: string,
-  productInput: Omit<Product, 'id' | 'shopifyId' | 'handle'>
+  productInput: Omit<Product, 'id' | 'skuCode' | 'handle'>
 ): Promise<{ product: Product; overlay: PublicStoreOverlay }> {
   return apiJson('/api/store/products', { method: 'POST', body: JSON.stringify(productInput) }, token);
 }
@@ -255,11 +269,29 @@ export function deleteAlarmOnServerApi(token: string, alarmId: string): Promise<
   return apiJson(`/api/store/alarms/${encodeURIComponent(alarmId)}`, { method: 'DELETE' }, token);
 }
 
-export function saveShopifyConfigOnServerApi(
+export function saveCommerceConfigOnServerApi(
   token: string,
-  cfg: ShopifyConfig
-): Promise<{ ok: boolean }> {
-  return apiJson('/api/store/integrations/shopify', { method: 'PUT', body: JSON.stringify(cfg) }, token);
+  cfg: StoreCommerceConfig
+): Promise<{ ok: boolean; commerceConfig: StoreCommerceConfig; overlay: PublicStoreOverlay }> {
+  return apiJson('/api/store/commerce/config', { method: 'PUT', body: JSON.stringify(cfg) }, token);
+}
+
+export function runCommerceAuditOnServerApi(
+  token: string,
+  currentProducts: Product[]
+): Promise<{
+  ok: boolean;
+  auditedCount: number;
+  alertsTriggered: number;
+  message: string;
+  commerceConfig: StoreCommerceConfig;
+  overlay: PublicStoreOverlay;
+}> {
+  return apiJson(
+    '/api/store/commerce/audit',
+    { method: 'POST', body: JSON.stringify({ currentProducts }) },
+    token
+  );
 }
 
 export function appendSyncLogOnServerApi(
@@ -269,7 +301,7 @@ export function appendSyncLogOnServerApi(
   status: 'success' | 'info' | 'warning'
 ): Promise<{ ok: boolean }> {
   return apiJson(
-    '/api/store/integrations/log',
+    '/api/store/commerce/log',
     { method: 'POST', body: JSON.stringify({ event, details, status }) },
     token
   );
@@ -327,3 +359,80 @@ export function dispatchOrderOnServerApi(
     token
   );
 }
+
+// ================= PAYNOW PAYMENT GATEWAY =================
+
+export function fetchPaynowConfigApi(): Promise<PaynowConfigStatus> {
+  return apiJson('/api/payments/paynow/config');
+}
+
+export function initiatePaynowPaymentApi(
+  token: string,
+  params: {
+    items: CartItem[];
+    shippingMethod: 'express' | 'standard';
+    discountCode?: string;
+    discountPercentage: number;
+    email?: string;
+    mode: PaynowPaymentMode;
+    phone?: string;
+    currentProducts?: Product[];
+  }
+): Promise<PaynowInitResult> {
+  return apiJson(
+    '/api/payments/paynow/initiate',
+    { method: 'POST', body: JSON.stringify(params) },
+    token
+  );
+}
+
+export function pollPaynowStatusApi(
+  token: string,
+  reference: string
+): Promise<PaynowStatusResult> {
+  return apiJson(`/api/payments/paynow/status/${encodeURIComponent(reference)}`, {}, token);
+}
+
+// ================= WOOCOMMERCE INTEGRATION =================
+
+export function fetchWooCommerceStatusApi(token: string): Promise<WooCommerceStatus> {
+  return apiJson('/api/integrations/woocommerce/status', {}, token);
+}
+
+export function testWooCommerceConnectionApi(token: string): Promise<WooCommerceTestResult> {
+  return apiJson('/api/integrations/woocommerce/test', { method: 'POST' }, token);
+}
+
+export function updateWooCommerceSettingsApi(
+  token: string,
+  autoSyncOrders: boolean
+): Promise<{ ok: boolean; status: WooCommerceStatus }> {
+  return apiJson(
+    '/api/integrations/woocommerce/settings',
+    { method: 'PUT', body: JSON.stringify({ autoSyncOrders }) },
+    token
+  );
+}
+
+export function pullWooProductsApi(
+  token: string
+): Promise<WooCommerceSyncSummary & { overlay: PublicStoreOverlay }> {
+  return apiJson('/api/integrations/woocommerce/sync/products/pull', { method: 'POST' }, token);
+}
+
+export function pushWooProductsApi(
+  token: string,
+  currentProducts: Product[]
+): Promise<WooCommerceSyncSummary & { overlay: PublicStoreOverlay }> {
+  return apiJson(
+    '/api/integrations/woocommerce/sync/products/push',
+    { method: 'POST', body: JSON.stringify({ currentProducts }) },
+    token
+  );
+}
+
+export function pullWooOrdersApi(token: string): Promise<WooCommerceSyncSummary> {
+  return apiJson('/api/integrations/woocommerce/sync/orders/pull', { method: 'POST' }, token);
+}
+
+

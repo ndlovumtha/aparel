@@ -27,7 +27,8 @@ import {
   normalizeStaffPermissions,
   registerCustomerAccount,
   revokeSessionToken,
-  saveShopifyConfigOnServer,
+  runCommerceAuditOnServer,
+  saveCommerceConfigOnServer,
   sendStockAlarmOnServer,
   updateProductVariantsOnServer,
   updateStaffAccount,
@@ -39,14 +40,40 @@ import {
   type GarmentSize,
   type OrderStatus,
   type Product,
-  type ShopifyConfig,
   type StaffPermission,
   type StockAlarmType,
+  type StoreCommerceConfig,
 } from '../src/types/store.ts';
+import {
+  getPaynowConfigStatus,
+  handlePaynowResultWebhook,
+  initiatePaynowTransaction,
+  pollPaynowTransactionStatus,
+  verifyFirebaseIdToken,
+} from './paynowService.ts';
+import {
+  ensureWooProductsSyncedForPublicStore,
+  getWooCommerceStatus,
+  handleWooCommerceWebhook,
+  pullOrdersFromWooCommerce,
+  pullProductsFromWooCommerce,
+  pushProductsToWooCommerce,
+  setWooAutoOrderSync,
+  syncLocalOrderToWooCommerce,
+  testWooCommerceConnection,
+} from './wooService.ts';
+
+interface CheckoutCaller {
+  callerId: string;
+  email: string;
+}
 
 interface AuthenticatedRequest extends Request {
   sessionUser?: NonNullable<ReturnType<typeof getAccountById>>;
+  checkoutCaller?: CheckoutCaller;
+  wooActorLabel?: string;
   rawToken?: string;
+  rawBody?: Buffer;
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -75,6 +102,40 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
   req.sessionUser = account;
   req.rawToken = token;
   next();
+}
+
+async function requireCheckoutCaller(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required to initiate payment.' });
+    return;
+  }
+
+  const verifiedSession = verifySessionToken(token);
+  if (verifiedSession) {
+    const account = getAccountById(verifiedSession.sub);
+    if (account) {
+      req.sessionUser = account;
+      req.checkoutCaller = { callerId: account.id, email: account.email };
+      req.rawToken = token;
+      next();
+      return;
+    }
+  }
+
+  const firebaseUser = await verifyFirebaseIdToken(token);
+  if (firebaseUser) {
+    req.checkoutCaller = { callerId: firebaseUser.uid, email: firebaseUser.email };
+    req.rawToken = token;
+    next();
+    return;
+  }
+
+  res.status(401).json({ error: 'Invalid or expired authentication token.' });
 }
 
 function requireRole(allowedRoles: AccountRole[]) {
@@ -116,6 +177,70 @@ function requirePermission(allowedPermissions: StaffPermission[]) {
   };
 }
 
+async function requireWooOperator(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required to manage WooCommerce integration.' });
+    return;
+  }
+
+  const verifiedSession = verifySessionToken(token);
+  if (verifiedSession) {
+    const account = getAccountById(verifiedSession.sub);
+    if (account) {
+      const hasRight =
+        account.role === 'superuser' ||
+        (account.role === 'staff' &&
+          Array.isArray(account.permissions) &&
+          account.permissions.includes('manage_integrations'));
+      if (!hasRight) {
+        res.status(403).json({
+          error: 'Your rights profile does not allow managing WooCommerce integrations.',
+        });
+        return;
+      }
+      req.sessionUser = account;
+      req.wooActorLabel = `@${account.username}`;
+      req.rawToken = token;
+      next();
+      return;
+    }
+  }
+
+  const firebaseUser = await verifyFirebaseIdToken(token);
+  const adminEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'blujay1809@gmail.com')
+    .trim()
+    .toLowerCase();
+  if (firebaseUser && firebaseUser.email.toLowerCase() === adminEmail) {
+    req.wooActorLabel = firebaseUser.email;
+    req.rawToken = token;
+    next();
+    return;
+  }
+
+  res.status(401).json({ error: 'Valid operations admin authentication required.' });
+}
+
+function extractSafeRequestOrigin(req: Request): string | undefined {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim();
+  const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+    .split(',')[0]
+    .trim();
+  if (
+    (forwardedProto === 'https' || forwardedProto === 'http') &&
+    /^[a-zA-Z0-9.:-]+$/.test(rawHost)
+  ) {
+    return `${forwardedProto}://${rawHost}`;
+  }
+  return undefined;
+}
+
 function handleError(res: Response, err: unknown): void {
   if (err instanceof HttpError) {
     res.status(err.status).json({ error: err.message });
@@ -126,7 +251,17 @@ function handleError(res: Response, err: unknown): void {
 }
 
 export function registerApiRoutes(app: Express): void {
-  app.use('/api', express.json({ limit: '1mb' }));
+  app.use(
+    '/api',
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as AuthenticatedRequest).rawBody = buf;
+      },
+    })
+  );
+  app.use('/api/payments/paynow/result', express.urlencoded({ extended: false, limit: '64kb' }));
+  app.use('/api/integrations/woocommerce/webhook', express.urlencoded({ extended: false, limit: '64kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok' });
@@ -322,8 +457,9 @@ export function registerApiRoutes(app: Express): void {
 
   // ================= STORE CATALOG & OPERATIONS (SUPERUSER + STAFF) =================
 
-  app.get('/api/store/public', (_req: Request, res: Response) => {
+  app.get('/api/store/public', async (_req: Request, res: Response) => {
     try {
+      await ensureWooProductsSyncedForPublicStore();
       res.json(getPublicStoreOverlay());
     } catch (err) {
       handleError(res, err);
@@ -347,7 +483,7 @@ export function registerApiRoutes(app: Express): void {
     requirePermission(['manage_catalog_variants']),
     (req: AuthenticatedRequest, res: Response) => {
       try {
-        const productInput = req.body as Omit<Product, 'id' | 'shopifyId' | 'handle'>;
+        const productInput = req.body as Omit<Product, 'id' | 'skuCode' | 'handle'>;
         if (!productInput || !productInput.title) {
           res.status(400).json({ error: 'Product title is required.' });
           return;
@@ -492,12 +628,13 @@ export function registerApiRoutes(app: Express): void {
   );
 
   app.put(
-    '/api/store/integrations/shopify',
+    '/api/store/commerce/config',
     requirePermission(['manage_integrations']),
     (req: AuthenticatedRequest, res: Response) => {
       try {
-        saveShopifyConfigOnServer(req.body as ShopifyConfig, req.sessionUser!);
-        res.json({ ok: true });
+        const body = (req.body || {}) as Partial<StoreCommerceConfig>;
+        const updated = saveCommerceConfigOnServer(body, req.sessionUser!);
+        res.json({ ok: true, commerceConfig: updated, overlay: getPublicStoreOverlay() });
       } catch (err) {
         handleError(res, err);
       }
@@ -505,7 +642,28 @@ export function registerApiRoutes(app: Express): void {
   );
 
   app.post(
-    '/api/store/integrations/log',
+    '/api/store/commerce/audit',
+    requirePermission(['manage_integrations']),
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { currentProducts } = req.body ?? {};
+        const result = runCommerceAuditOnServer(
+          Array.isArray(currentProducts) ? (currentProducts as Product[]) : [],
+          req.sessionUser!
+        );
+        res.json({
+          ok: true,
+          ...result,
+          overlay: getPublicStoreOverlay(),
+        });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/store/commerce/log',
     requirePermission(['manage_integrations']),
     (req: AuthenticatedRequest, res: Response) => {
       try {
@@ -522,6 +680,206 @@ export function registerApiRoutes(app: Express): void {
     }
   );
 
+  // ================= WOOCOMMERCE REST API & WEBHOOK INTEGRATION =================
+
+  app.get(
+    '/api/integrations/woocommerce/status',
+    requireWooOperator,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json(getWooCommerceStatus(extractSafeRequestOrigin(req)));
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/integrations/woocommerce/test',
+    requireWooOperator,
+    async (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await testWooCommerceConnection();
+        res.json(result);
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.put(
+    '/api/integrations/woocommerce/settings',
+    requireWooOperator,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { autoSyncOrders } = req.body ?? {};
+        const status = setWooAutoOrderSync(
+          Boolean(autoSyncOrders),
+          req.wooActorLabel || 'Admin',
+          extractSafeRequestOrigin(req)
+        );
+        res.json({ ok: true, status });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/integrations/woocommerce/sync/products/pull',
+    requireWooOperator,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const summary = await pullProductsFromWooCommerce(
+          req.wooActorLabel || 'Admin',
+          extractSafeRequestOrigin(req)
+        );
+        res.json({ ...summary, overlay: getPublicStoreOverlay() });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/integrations/woocommerce/sync/products/push',
+    requireWooOperator,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { currentProducts } = req.body ?? {};
+        const summary = await pushProductsToWooCommerce({
+          actorLabel: req.wooActorLabel || 'Admin',
+          currentProducts: Array.isArray(currentProducts) ? (currentProducts as Product[]) : undefined,
+          originHint: extractSafeRequestOrigin(req),
+        });
+        res.json({ ...summary, overlay: getPublicStoreOverlay() });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/integrations/woocommerce/sync/orders/pull',
+    requireWooOperator,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const summary = await pullOrdersFromWooCommerce(
+          req.wooActorLabel || 'Admin',
+          extractSafeRequestOrigin(req)
+        );
+        res.json(summary);
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post('/api/integrations/woocommerce/webhook', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const signatureHeader = String(req.headers['x-wc-webhook-signature'] || '');
+      const topicHeader = String(req.headers['x-wc-webhook-topic'] || '');
+      const result = await handleWooCommerceWebhook({
+        rawBody: req.rawBody,
+        body: req.body,
+        signatureHeader,
+        topicHeader,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  // ================= PAYNOW PAYMENT GATEWAY =================
+
+  app.get('/api/payments/paynow/config', (_req: Request, res: Response) => {
+    try {
+      res.json(getPaynowConfigStatus());
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  app.post(
+    '/api/payments/paynow/initiate',
+    requireCheckoutCaller,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const caller = req.checkoutCaller!;
+        const {
+          items,
+          shippingMethod,
+          discountCode,
+          discountPercentage,
+          email,
+          mode,
+          phone,
+          currentProducts,
+        } = req.body ?? {};
+
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+          .split(',')[0]
+          .trim();
+        const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+          .split(',')[0]
+          .trim();
+        const safeOrigin =
+          (forwardedProto === 'https' || forwardedProto === 'http') &&
+          /^[a-zA-Z0-9.:-]+$/.test(rawHost)
+            ? `${forwardedProto}://${rawHost}`
+            : undefined;
+
+        const result = await initiatePaynowTransaction({
+          callerId: caller.callerId,
+          callerEmail: caller.email,
+          items: Array.isArray(items) ? items : [],
+          shippingMethod: shippingMethod === 'standard' ? 'standard' : 'express',
+          discountCode: typeof discountCode === 'string' ? discountCode : undefined,
+          discountPercentage: Number(discountPercentage ?? 0),
+          email: typeof email === 'string' ? email : undefined,
+          mode: mode === 'ecocash' || mode === 'onemoney' ? mode : 'web',
+          phone: typeof phone === 'string' ? phone : undefined,
+          currentProducts: Array.isArray(currentProducts) ? currentProducts : undefined,
+          originHint: safeOrigin,
+        });
+
+        res.status(201).json(result);
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/payments/paynow/status/:reference',
+    requireCheckoutCaller,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const caller = req.checkoutCaller!;
+        const reference = String(req.params.reference || '').trim();
+        const status = await pollPaynowTransactionStatus({
+          reference,
+          callerId: caller.callerId,
+        });
+        res.json(status);
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post('/api/payments/paynow/result', async (req: Request, res: Response) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const result = await handlePaynowResultWebhook(body);
+      res.status(200).json(result);
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
   // ================= CUSTOMER ORDERS & DISPATCH =================
 
   app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -534,6 +892,7 @@ export function registerApiRoutes(app: Express): void {
         discountPercentage: Number(discountPercentage ?? 0),
         currentProducts: Array.isArray(currentProducts) ? currentProducts : [],
       });
+      void syncLocalOrderToWooCommerce(order.orderNumber);
       res.status(201).json({ order, overlay: getPublicStoreOverlay() });
     } catch (err) {
       handleError(res, err);
@@ -597,6 +956,7 @@ export function registerApiRoutes(app: Express): void {
           },
           req.sessionUser!
         );
+        void syncLocalOrderToWooCommerce(updatedOrder.orderNumber);
         res.json({ order: updatedOrder });
       } catch (err) {
         handleError(res, err);

@@ -36,10 +36,10 @@ export const DIRTY_DOZEN_TESTS: RulesTestCase[] = [
   {
     id: 'DD-03',
     name: 'Unverified Email Admin Spoofing',
-    collectionPath: '/integrations/shopify',
+    collectionPath: '/integrations/ecommerce',
     operation: 'update',
     auth: { uid: 'spoof-999', email: 'blujay1809@gmail.com', email_verified: false },
-    payload: { storeDomain: 'evil.myshopify.com' },
+    payload: { taxRatePercent: 999 },
     expected: 'PERMISSION_DENIED',
   },
   {
