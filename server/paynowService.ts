@@ -13,6 +13,7 @@ import type {
 import {
   appendSyncLogOnServer,
   computeServerOrderTotals,
+  getEffectivePaynowCredentialsConfig,
   getPaynowTransactionByReference,
   HttpError,
   savePaynowTransactionOnServer,
@@ -127,21 +128,20 @@ export async function verifyFirebaseIdToken(
 }
 
 export function getPaynowConfigStatus(): PaynowConfigStatus {
-  const id = (process.env.PAYNOW_INTEGRATION_ID || '').trim();
-  const key = (process.env.PAYNOW_INTEGRATION_KEY || '').trim();
+  const { integrationId, integrationKey, credentialSource } = getEffectivePaynowCredentialsConfig();
   return {
-    configured: Boolean(id && key),
+    configured: Boolean(integrationId && integrationKey),
+    credentialSource,
     modes: ['web', 'ecocash', 'onemoney'],
   };
 }
 
 function getPaynowCredentials(): { integrationId: string; integrationKey: string } {
-  const integrationId = (process.env.PAYNOW_INTEGRATION_ID || '').trim();
-  const integrationKey = (process.env.PAYNOW_INTEGRATION_KEY || '').trim();
+  const { integrationId, integrationKey } = getEffectivePaynowCredentialsConfig();
   if (!integrationId || !integrationKey) {
     throw new HttpError(
       503,
-      'Paynow service credentials are not configured. Set PAYNOW_INTEGRATION_ID and PAYNOW_INTEGRATION_KEY in server environment secrets.'
+      'Paynow service credentials are not configured. Set PAYNOW_INTEGRATION_ID and PAYNOW_INTEGRATION_KEY in environment secrets or save them in Admin -> Commerce Core.'
     );
   }
   return { integrationId, integrationKey };

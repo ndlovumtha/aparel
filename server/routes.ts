@@ -16,6 +16,7 @@ import {
   dispatchOrderOnServer,
   getAccountById,
   getBootstrapStatus,
+  getEffectiveServerProducts,
   getOperationsSnapshot,
   getOrderShippingOnServer,
   getOrderTrackingOnServer,
@@ -29,6 +30,8 @@ import {
   revokeSessionToken,
   runCommerceAuditOnServer,
   saveCommerceConfigOnServer,
+  savePaynowCredentialsOnServer,
+  saveWooCredentialsOnServer,
   sendStockAlarmOnServer,
   updateProductVariantsOnServer,
   updateStaffAccount,
@@ -250,7 +253,67 @@ function handleError(res: Response, err: unknown): void {
   res.status(500).json({ error: 'Internal server error.' });
 }
 
+function isAllowedCorsOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+
+    if (
+      host === 'offsideapparell.com' ||
+      host.endsWith('.offsideapparell.com') ||
+      host === 'localhost' ||
+      host === '127.0.0.1'
+    ) {
+      return true;
+    }
+
+    const appUrl = (process.env.APP_URL || '').trim();
+    if (appUrl && appUrl !== 'MY_APP_URL') {
+      try {
+        if (new URL(appUrl).origin === parsed.origin) return true;
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+
+    const extraOrigins = (process.env.ALLOWED_CORS_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const candidate of extraOrigins) {
+      try {
+        if (new URL(candidate).origin === parsed.origin) return true;
+      } catch {
+        // Ignore invalid entry
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function registerApiRoutes(app: Express): void {
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin && isAllowedCorsOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-WC-Webhook-Signature, X-WC-Webhook-Topic, X-WC-Webhook-Source'
+      );
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(
     '/api',
     express.json({
@@ -461,6 +524,23 @@ export function registerApiRoutes(app: Express): void {
     try {
       await ensureWooProductsSyncedForPublicStore();
       res.json(getPublicStoreOverlay());
+    } catch (err) {
+      handleError(res, err);
+    }
+  });
+
+  app.get('/api/products', async (_req: Request, res: Response) => {
+    try {
+      await ensureWooProductsSyncedForPublicStore();
+      const overlay = getPublicStoreOverlay();
+      res.json({
+        ok: true,
+        products: getEffectiveServerProducts(),
+        commerceConfig: overlay.commerceConfig,
+        wooConfigured: overlay.wooConfigured,
+        wooStoreHost: overlay.wooStoreHost,
+        wooLastSyncAt: overlay.wooLastSyncAt,
+      });
     } catch (err) {
       handleError(res, err);
     }
@@ -719,6 +799,62 @@ export function registerApiRoutes(app: Express): void {
           extractSafeRequestOrigin(req)
         );
         res.json({ ok: true, status });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.put(
+    '/api/integrations/woocommerce/credentials',
+    requireWooOperator,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { storeUrl, consumerKey, consumerSecret, webhookSecret } = (req.body ?? {}) as {
+          storeUrl?: string;
+          consumerKey?: string;
+          consumerSecret?: string;
+          webhookSecret?: string;
+        };
+        saveWooCredentialsOnServer(
+          {
+            storeUrl: typeof storeUrl === 'string' ? storeUrl : undefined,
+            consumerKey: typeof consumerKey === 'string' ? consumerKey : undefined,
+            consumerSecret: typeof consumerSecret === 'string' ? consumerSecret : undefined,
+            webhookSecret: typeof webhookSecret === 'string' ? webhookSecret : undefined,
+          },
+          req.wooActorLabel || 'Admin'
+        );
+        res.json({
+          ok: true,
+          status: getWooCommerceStatus(extractSafeRequestOrigin(req)),
+        });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.put(
+    '/api/integrations/paynow/credentials',
+    requireWooOperator,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { integrationId, integrationKey } = (req.body ?? {}) as {
+          integrationId?: string;
+          integrationKey?: string;
+        };
+        savePaynowCredentialsOnServer(
+          {
+            integrationId: String(integrationId || ''),
+            integrationKey: String(integrationKey || ''),
+          },
+          req.wooActorLabel || 'Admin'
+        );
+        res.json({
+          ok: true,
+          status: getPaynowConfigStatus(),
+        });
       } catch (err) {
         handleError(res, err);
       }

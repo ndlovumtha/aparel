@@ -55,6 +55,14 @@ export interface BootstrapStatus {
   envConfigured: boolean;
 }
 
+const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return RAW_API_BASE ? `${RAW_API_BASE}${normalized}` : normalized;
+}
+
 async function apiJson<T>(
   url: string,
   options: RequestInit = {},
@@ -68,12 +76,16 @@ async function apiJson<T>(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(resolveApiUrl(url), { ...options, headers });
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
   if (text) {
+    const trimmed = text.trim();
+    if (trimmed.startsWith('<')) {
+      throw new Error('Server API returned HTML instead of JSON.');
+    }
     try {
-      parsed = JSON.parse(text) as Record<string, unknown>;
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
     } catch {
       parsed = {};
     }
@@ -335,7 +347,7 @@ export async function fetchOrderTrackingOnServerApi(
 ): Promise<ShipmentTrackingRecord | null> {
   const clean = orderNumber.trim().toUpperCase();
   if (!/^[A-Z0-9_-]{3,32}$/.test(clean)) return null;
-  const res = await fetch(`/api/orders/${encodeURIComponent(clean)}/tracking`);
+  const res = await fetch(resolveApiUrl(`/api/orders/${encodeURIComponent(clean)}/tracking`));
   if (!res.ok) return null;
   const data = (await res.json()) as { tracking?: ShipmentTrackingRecord };
   return data.tracking || null;
@@ -435,4 +447,32 @@ export function pullWooOrdersApi(token: string): Promise<WooCommerceSyncSummary>
   return apiJson('/api/integrations/woocommerce/sync/orders/pull', { method: 'POST' }, token);
 }
 
+export function saveWooCommerceCredentialsApi(
+  token: string,
+  params: {
+    storeUrl?: string;
+    consumerKey?: string;
+    consumerSecret?: string;
+    webhookSecret?: string;
+  }
+): Promise<{ ok: boolean; status: WooCommerceStatus }> {
+  return apiJson(
+    '/api/integrations/woocommerce/credentials',
+    { method: 'PUT', body: JSON.stringify(params) },
+    token
+  );
+}
 
+export function savePaynowCredentialsApi(
+  token: string,
+  params: {
+    integrationId: string;
+    integrationKey: string;
+  }
+): Promise<{ ok: boolean; status: PaynowConfigStatus }> {
+  return apiJson(
+    '/api/integrations/paynow/credentials',
+    { method: 'PUT', body: JSON.stringify(params) },
+    token
+  );
+}

@@ -16,6 +16,7 @@ import type {
 import { normalizeProductCategory } from '../src/types/store.ts';
 import {
   appendSyncLogOnServer,
+  getEffectiveWooCredentialsConfig,
   getEffectiveServerProducts,
   getOrderEntryForWooSync,
   getWooSyncState,
@@ -127,36 +128,75 @@ interface WooOrderPayload {
 
 
 
+interface WooStoreApiProductPayload {
+  id: number;
+  name?: string;
+  slug?: string;
+  sku?: string;
+  type?: string;
+  description?: string;
+  short_description?: string;
+  on_sale?: boolean;
+  is_in_stock?: boolean;
+  prices?: {
+    price?: string;
+    regular_price?: string;
+    sale_price?: string;
+    currency_code?: string;
+    currency_minor_unit?: number;
+  };
+  categories?: { id?: number; name?: string; slug?: string }[];
+  images?: { id?: number; src?: string; thumbnail?: string }[];
+  attributes?: {
+    id?: number;
+    name?: string;
+    terms?: { id?: number; name?: string; slug?: string }[];
+  }[];
+}
+
+function getWooStoreBase(): { apiBase: string; host: string; storeUrl: string } {
+  const creds = getEffectiveWooCredentialsConfig();
+  const parsed = creds.storeUrl ? parseValidatedWooBaseUrl(creds.storeUrl) : null;
+  if (!parsed) {
+    throw new HttpError(
+      400,
+      'WooCommerce Store URL must be a valid public HTTPS store URL (e.g. https://store.offsideapparell.com).'
+    );
+  }
+  return {
+    apiBase: parsed.apiBase,
+    host: parsed.host,
+    storeUrl: creds.storeUrl,
+  };
+}
+
 function getWooCredentials(): {
   apiBase: string;
   host: string;
   consumerKey: string;
   consumerSecret: string;
 } {
-  const rawUrl = (process.env.WOOCOMMERCE_STORE_URL || '').trim();
-  const consumerKey = (process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
-  const consumerSecret = (process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
-
-  if (!rawUrl || !consumerKey || !consumerSecret) {
+  const creds = getEffectiveWooCredentialsConfig();
+  if (!creds.storeUrl || !creds.consumerKey || !creds.consumerSecret) {
     throw new HttpError(
       503,
-      'WooCommerce credentials are not configured. Set WOOCOMMERCE_STORE_URL, WOOCOMMERCE_CONSUMER_KEY, and WOOCOMMERCE_CONSUMER_SECRET in server environment secrets.'
+      'WooCommerce REST API keys are not configured. Enter your Consumer Key and Consumer Secret in Admin -> Commerce Core or set WOOCOMMERCE_CONSUMER_KEY and WOOCOMMERCE_CONSUMER_SECRET.'
     );
   }
 
-  const parsed = parseValidatedWooBaseUrl(rawUrl);
+  const parsed = parseValidatedWooBaseUrl(creds.storeUrl);
   if (!parsed) {
     throw new HttpError(
       400,
-      'WOOCOMMERCE_STORE_URL must be a valid public HTTPS WooCommerce store URL (e.g. https://shop.example.com).'
+      'WOOCOMMERCE_STORE_URL must be a valid public HTTPS WooCommerce store URL (e.g. https://store.offsideapparell.com).'
     );
   }
 
   return {
     apiBase: parsed.apiBase,
     host: parsed.host,
-    consumerKey,
-    consumerSecret,
+    consumerKey: creds.consumerKey,
+    consumerSecret: creds.consumerSecret,
   };
 }
 
@@ -186,18 +226,18 @@ function resolveWebhookUrl(originHint?: string): string {
 }
 
 export function getWooCommerceStatus(originHint?: string): WooCommerceStatus {
-  const rawUrl = (process.env.WOOCOMMERCE_STORE_URL || '').trim();
-  const consumerKey = (process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
-  const consumerSecret = (process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
-  const webhookSecret = (process.env.WOOCOMMERCE_WEBHOOK_SECRET || '').trim();
-
-  const parsed = rawUrl ? parseValidatedWooBaseUrl(rawUrl) : null;
-  const configured = Boolean(parsed && consumerKey && consumerSecret);
+  const creds = getEffectiveWooCredentialsConfig();
+  const parsed = creds.storeUrl ? parseValidatedWooBaseUrl(creds.storeUrl) : null;
+  const configured = Boolean(parsed && creds.consumerKey && creds.consumerSecret);
+  const publicSyncActive = Boolean(parsed);
   const syncState = getWooSyncState();
 
   return {
     configured,
-    webhookSecretConfigured: Boolean(webhookSecret),
+    publicSyncActive,
+    credentialSource: creds.credentialSource,
+    webhookSecretConfigured: Boolean(creds.webhookSecret),
+    storeUrl: parsed?.apiBase ?? null,
     storeHost: parsed?.host ?? null,
     webhookUrl: resolveWebhookUrl(originHint),
     autoSyncOrders: syncState.autoSyncOrders,
@@ -215,22 +255,36 @@ async function wooRequest<T>(
 ): Promise<T> {
   const creds = getWooCredentials();
   const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
-  const url = `${creds.apiBase}/wp-json/wc/v3${cleanPath}`;
+  const baseUrl = `${creds.apiBase}/wp-json/wc/v3${cleanPath}`;
   const authHeader = `Basic ${Buffer.from(`${creds.consumerKey}:${creds.consumerSecret}`).toString('base64')}`;
 
-  let resp: Response;
-  try {
-    resp = await fetch(url, {
+  const doFetch = async (targetUrl: string, includeAuthHeader: boolean): Promise<Response> => {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'OffsideApparell-CommerceSync/1.0',
+    };
+    if (includeAuthHeader) {
+      headers.Authorization = authHeader;
+    }
+    return fetch(targetUrl, {
       method: options.method || 'GET',
-      headers: {
-        Authorization: authHeader,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': 'OffsideApparel-CommerceSync/1.0',
-      },
+      headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: AbortSignal.timeout(15000),
     });
+  };
+
+  let resp: Response;
+  try {
+    resp = await doFetch(baseUrl, true);
+    // Many WordPress/cPanel/LiteSpeed hosts strip the HTTP Authorization header; retry via HTTPS query auth
+    if (resp.status === 401 || resp.status === 403) {
+      const urlWithQuery = new URL(baseUrl);
+      urlWithQuery.searchParams.set('consumer_key', creds.consumerKey);
+      urlWithQuery.searchParams.set('consumer_secret', creds.consumerSecret);
+      resp = await doFetch(urlWithQuery.toString(), false);
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to reach WooCommerce store.';
     updateWooSyncState({ lastError: msg });
@@ -260,6 +314,44 @@ async function wooRequest<T>(
     throw new HttpError(resp.status >= 400 && resp.status < 500 ? 400 : 502, safeMsg);
   }
 
+  return parsedJson as T;
+}
+
+async function wooPublicStoreRequest<T>(endpointPath: string): Promise<T> {
+  const { apiBase } = getWooStoreBase();
+  const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
+  const targetUrl = `${apiBase}/wp-json/wc/store/v1${cleanPath}`;
+
+  let resp: Response;
+  try {
+    resp = await fetch(targetUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'OffsideApparell-StorefrontSync/1.0',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to reach WooCommerce public Store API.';
+    throw new HttpError(502, `WooCommerce public API failed: ${msg}`);
+  }
+
+  const rawText = await resp.text();
+  let parsedJson: unknown = null;
+  if (rawText) {
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      parsedJson = null;
+    }
+  }
+  if (!resp.ok || parsedJson === null) {
+    throw new HttpError(
+      resp.status >= 400 && resp.status < 500 ? 400 : 502,
+      `WooCommerce Store API returned HTTP ${resp.status}`
+    );
+  }
   return parsedJson as T;
 }
 
@@ -427,13 +519,73 @@ function mapWooProductToStoreProduct(
     weightGsm: 145,
     fabricSpecs: {
       composition: 'Performance Technical Knit',
-      treatment: 'Hydrophobic Quick-Dry Finish',
-      seamType: 'Reinforced Athletic Flatlock',
-      breathabilityRating: '94% Airflow',
+      treatment: 'Moisture-Wicking Finish',
+      seamType: 'Reinforced Twin-Needle Seam',
+      breathabilityRating: 'Breathable Weave',
     },
     athleteFitNotes: 'Standard tailored sizing with verified per-size warehouse stock.',
     featured: Boolean(wc.featured),
   };
+}
+
+function mapWooStoreApiProductToStoreProduct(
+  wc: WooStoreApiProductPayload
+): Omit<Product, 'id'> {
+  const minorUnit =
+    typeof wc.prices?.currency_minor_unit === 'number' && wc.prices.currency_minor_unit >= 0
+      ? wc.prices.currency_minor_unit
+      : 2;
+  const divisor = Math.pow(10, minorUnit);
+  const rawPrice = Number(wc.prices?.price || 0) / divisor;
+  const rawRegular = Number(wc.prices?.regular_price || wc.prices?.price || 0) / divisor;
+  const rawSale = Number(wc.prices?.sale_price || 0) / divisor;
+
+  const sizeAttr = wc.attributes?.find((a) => /size/i.test(String(a.name || '')));
+  const colorAttr = wc.attributes?.find((a) => /colou?r/i.test(String(a.name || '')));
+
+  const converted: WooProductPayload = {
+    id: wc.id,
+    name: wc.name,
+    slug: wc.slug,
+    sku: wc.sku,
+    type: wc.type,
+    status: 'publish',
+    description: wc.description,
+    short_description: wc.short_description,
+    price: Number.isFinite(rawPrice) && rawPrice > 0 ? String(rawPrice) : '45',
+    regular_price: Number.isFinite(rawRegular) && rawRegular > 0 ? String(rawRegular) : '45',
+    sale_price:
+      wc.on_sale && Number.isFinite(rawSale) && rawSale > 0 && rawSale < rawRegular
+        ? String(rawSale)
+        : '',
+    stock_status: wc.is_in_stock === false ? 'outofstock' : 'instock',
+    categories: wc.categories,
+    images: wc.images,
+    attributes: [
+      ...(sizeAttr
+        ? [
+            {
+              name: sizeAttr.name,
+              options: (sizeAttr.terms || [])
+                .map((t) => String(t.name || '').trim())
+                .filter((n) => n && n.toLowerCase() !== 'default title'),
+            },
+          ]
+        : []),
+      ...(colorAttr
+        ? [
+            {
+              name: colorAttr.name,
+              options: (colorAttr.terms || [])
+                .map((t) => String(t.name || '').trim())
+                .filter((n) => n && n.toLowerCase() !== 'default title'),
+            },
+          ]
+        : []),
+    ],
+  };
+
+  return mapWooProductToStoreProduct(converted);
 }
 
 function mapWooOrderToEntry(wcOrder: WooOrderPayload) {
@@ -586,8 +738,28 @@ function mapWooOrderToEntry(wcOrder: WooOrderPayload) {
 }
 
 export async function testWooCommerceConnection(): Promise<WooCommerceTestResult> {
-  const creds = getWooCredentials();
+  const effectiveCreds = getEffectiveWooCredentialsConfig();
   const startedAt = Date.now();
+
+  if (!effectiveCreds.consumerKey || !effectiveCreds.consumerSecret) {
+    const storeBase = getWooStoreBase();
+    const publicCheck = await wooPublicStoreRequest<WooStoreApiProductPayload[]>('/products?per_page=1');
+    const latencyMs = Date.now() - startedAt;
+    updateWooSyncState({ lastError: null });
+    appendSyncLogOnServer(
+      'WOO_CONNECTION_VERIFIED',
+      `Connected to WooCommerce public Store API on ${storeBase.host} (${Array.isArray(publicCheck) ? publicCheck.length : 0} sample items) in ${latencyMs}ms.`,
+      'success'
+    );
+    return {
+      ok: true,
+      storeHost: storeBase.host,
+      latencyMs,
+      message: `Connected to public Store API on ${storeBase.host} in ${latencyMs}ms. Add Consumer Key & Secret for two-way order/inventory sync.`,
+    };
+  }
+
+  const creds = getWooCredentials();
 
   try {
     const statusPayload = await wooRequest<{
@@ -636,6 +808,11 @@ export async function pullProductsFromWooCommerce(
   actorLabel: string,
   originHint?: string
 ): Promise<WooCommerceSyncSummary> {
+  const effectiveCreds = getEffectiveWooCredentialsConfig();
+  if (!effectiveCreds.consumerKey || !effectiveCreds.consumerSecret) {
+    return pullProductsFromWooCommercePublicApi(actorLabel, originHint);
+  }
+
   const wooProducts = await wooRequest<WooProductPayload[]>('/products?per_page=100&status=publish');
   const rawList = Array.isArray(wooProducts) ? wooProducts : [];
 
@@ -714,13 +891,71 @@ export async function pullProductsFromWooCommerce(
   };
 }
 
+export async function pullProductsFromWooCommercePublicApi(
+  actorLabel: string,
+  originHint?: string
+): Promise<WooCommerceSyncSummary> {
+  const allProducts: WooStoreApiProductPayload[] = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const batch = await wooPublicStoreRequest<WooStoreApiProductPayload[]>(
+      `/products?per_page=100&page=${page}`
+    );
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    allProducts.push(...batch);
+    if (batch.length < 100) break;
+  }
+
+  let createdCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+
+  for (const wcProd of allProducts) {
+    if (!wcProd || typeof wcProd.id !== 'number') {
+      skippedCount += 1;
+      continue;
+    }
+    const cleanTitle = stripHtmlClean(wcProd.name).toLowerCase();
+    if (!cleanTitle || cleanTitle === '(no title)') {
+      skippedCount += 1;
+      continue;
+    }
+    const productData = mapWooStoreApiProductToStoreProduct(wcProd);
+    const result = upsertWooSyncedProductOnServer({
+      wooProductId: wcProd.id,
+      productData,
+      actorLabel,
+    });
+    if (result.action === 'created') createdCount += 1;
+    else updatedCount += 1;
+  }
+
+  updateWooSyncState({
+    lastSyncAt: new Date().toISOString(),
+    lastSyncDirection: 'pull_products',
+    lastError: null,
+  });
+
+  const message = `Imported ${createdCount} new and updated ${updatedCount} WooCommerce Store API products (${skippedCount} skipped).`;
+  appendSyncLogOnServer('WOO_PULL_PRODUCTS', `${actorLabel}: ${message}`, 'success');
+
+  return {
+    ok: true,
+    direction: 'pull_products',
+    createdCount,
+    updatedCount,
+    skippedCount,
+    message,
+    status: getWooCommerceStatus(originHint),
+  };
+}
+
 let inFlightPublicWooSync: Promise<void> | null = null;
 let lastPublicWooSyncAttemptMs = 0;
 const PUBLIC_WOO_SYNC_TTL_MS = 5 * 60 * 1000;
 
 export async function ensureWooProductsSyncedForPublicStore(): Promise<void> {
   const status = getWooCommerceStatus();
-  if (!status.configured) return;
+  if (!status.configured && !status.publicSyncActive) return;
 
   const now = Date.now();
   const hasLinkedProducts = status.linkedProductsCount > 0;
@@ -733,7 +968,13 @@ export async function ensureWooProductsSyncedForPublicStore(): Promise<void> {
 
   if (!inFlightPublicWooSync) {
     lastPublicWooSyncAttemptMs = now;
-    inFlightPublicWooSync = pullProductsFromWooCommerce('Storefront Auto-Sync')
+    const syncJob = status.configured
+      ? pullProductsFromWooCommerce('Storefront Auto-Sync').catch(() =>
+          pullProductsFromWooCommercePublicApi('Storefront Public Auto-Sync')
+        )
+      : pullProductsFromWooCommercePublicApi('Storefront Public Auto-Sync');
+
+    inFlightPublicWooSync = syncJob
       .then(() => undefined)
       .catch((err) => {
         const msg = err instanceof Error ? err.message : 'WooCommerce storefront auto-sync failed.';
@@ -1058,11 +1299,11 @@ export async function handleWooCommerceWebhook(params: {
     return { accepted: true, ping: true };
   }
 
-  const webhookSecret = (process.env.WOOCOMMERCE_WEBHOOK_SECRET || '').trim();
+  const webhookSecret = getEffectiveWooCredentialsConfig().webhookSecret;
   if (!webhookSecret) {
     throw new HttpError(
       503,
-      'WOOCOMMERCE_WEBHOOK_SECRET is not configured on the server to verify incoming WooCommerce webhooks.'
+      'WooCommerce webhook secret is not configured on the server to verify incoming webhooks.'
     );
   }
 

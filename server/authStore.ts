@@ -103,6 +103,15 @@ export interface WooSyncState {
   lastError: string | null;
   productLinks: Record<string, number>;
   orderLinks: Record<string, number>;
+  storeUrl?: string;
+  consumerKey?: string;
+  consumerSecret?: string;
+  webhookSecret?: string;
+}
+
+export interface PaynowSavedConfig {
+  integrationId?: string;
+  integrationKey?: string;
 }
 
 interface StoreData {
@@ -118,6 +127,7 @@ interface StoreData {
   syncLogs: SyncLogEntry[];
   paynowTransactions: PaynowTransactionRecord[];
   wooSync: WooSyncState;
+  paynowConfig?: PaynowSavedConfig;
 }
 
 export interface VerifiedTokenPayload {
@@ -186,6 +196,7 @@ function createInitialStore(): StoreData {
     syncLogs: [],
     paynowTransactions: [],
     wooSync: getDefaultWooSyncState(),
+    paynowConfig: {},
   };
 }
 
@@ -271,6 +282,19 @@ function readStore(): StoreData {
                   : {},
             }
           : getDefaultWooSyncState(),
+      paynowConfig:
+        parsed.paynowConfig && typeof parsed.paynowConfig === 'object'
+          ? {
+              integrationId:
+                typeof parsed.paynowConfig.integrationId === 'string'
+                  ? parsed.paynowConfig.integrationId.trim()
+                  : undefined,
+              integrationKey:
+                typeof parsed.paynowConfig.integrationKey === 'string'
+                  ? parsed.paynowConfig.integrationKey.trim()
+                  : undefined,
+            }
+          : {},
     };
   } catch {
     return createInitialStore();
@@ -1003,6 +1027,8 @@ export function isBlockedPrivateHost(hostname: string): boolean {
   return false;
 }
 
+export const DEFAULT_PUBLIC_WOO_STORE_URL = 'https://store.offsideapparell.com';
+
 export function parseValidatedWooBaseUrl(
   rawUrl: string
 ): { apiBase: string; host: string } | null {
@@ -1019,7 +1045,9 @@ export function parseValidatedWooBaseUrl(
     if (!parsed.hostname || isBlockedPrivateHost(parsed.hostname)) {
       return null;
     }
-    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const cleanPath = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/wp-json(?:\/wc\/(?:v\d+|store\/v\d+))?$/i, '');
     return {
       apiBase: `${parsed.origin}${cleanPath}`,
       host: parsed.host,
@@ -1027,6 +1055,139 @@ export function parseValidatedWooBaseUrl(
   } catch {
     return null;
   }
+}
+
+export function getEffectiveWooCredentialsConfig(): {
+  storeUrl: string;
+  consumerKey: string;
+  consumerSecret: string;
+  webhookSecret: string;
+  credentialSource: 'env' | 'saved' | 'none';
+} {
+  const store = readStore();
+  const saved = store.wooSync;
+  const envUrl = (process.env.WOOCOMMERCE_STORE_URL || '').trim();
+  const envKey = (process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim();
+  const envSecret = (process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim();
+  const envWebhook = (process.env.WOOCOMMERCE_WEBHOOK_SECRET || '').trim();
+
+  const savedUrl = (saved.storeUrl || '').trim();
+  const savedKey = (saved.consumerKey || '').trim();
+  const savedSecret = (saved.consumerSecret || '').trim();
+  const savedWebhook = (saved.webhookSecret || '').trim();
+
+  const fallbackPublicUrl = (process.env.DEFAULT_WOOCOMMERCE_STORE_URL || DEFAULT_PUBLIC_WOO_STORE_URL).trim();
+  const storeUrl = envUrl || savedUrl || fallbackPublicUrl;
+  const consumerKey = envKey || savedKey;
+  const consumerSecret = envSecret || savedSecret;
+  const webhookSecret = envWebhook || savedWebhook;
+
+  const credentialSource: 'env' | 'saved' | 'none' =
+    envKey && envSecret
+      ? 'env'
+      : savedKey && savedSecret
+      ? 'saved'
+      : 'none';
+
+  return {
+    storeUrl,
+    consumerKey,
+    consumerSecret,
+    webhookSecret,
+    credentialSource,
+  };
+}
+
+export function saveWooCredentialsOnServer(
+  params: {
+    storeUrl?: string;
+    consumerKey?: string;
+    consumerSecret?: string;
+    webhookSecret?: string;
+  },
+  actorLabel: string
+): WooSyncState {
+  const store = readStore();
+  const nextUrl =
+    params.storeUrl !== undefined ? params.storeUrl.trim().slice(0, 300) : store.wooSync.storeUrl;
+  if (nextUrl) {
+    const parsed = parseValidatedWooBaseUrl(nextUrl);
+    if (!parsed) {
+      throw new HttpError(
+        400,
+        'WooCommerce Store URL must be a valid public HTTPS domain (e.g. https://store.offsideapparell.com).'
+      );
+    }
+  }
+  const nextKey =
+    params.consumerKey !== undefined
+      ? params.consumerKey.trim().slice(0, 200)
+      : store.wooSync.consumerKey;
+  const nextSecret =
+    params.consumerSecret !== undefined
+      ? params.consumerSecret.trim().slice(0, 200)
+      : store.wooSync.consumerSecret;
+  const nextWebhook =
+    params.webhookSecret !== undefined
+      ? params.webhookSecret.trim().slice(0, 200)
+      : store.wooSync.webhookSecret;
+
+  store.wooSync = {
+    ...store.wooSync,
+    storeUrl: nextUrl || undefined,
+    consumerKey: nextKey || undefined,
+    consumerSecret: nextSecret || undefined,
+    webhookSecret: nextWebhook || undefined,
+    lastError: null,
+  };
+  appendLogInternal(
+    store,
+    'WOO_CREDENTIALS_UPDATED',
+    `${actorLabel} updated server WooCommerce API connection settings.`,
+    'info'
+  );
+  writeStore(store);
+  return store.wooSync;
+}
+
+export function getEffectivePaynowCredentialsConfig(): {
+  integrationId: string;
+  integrationKey: string;
+  credentialSource: 'env' | 'saved' | 'none';
+} {
+  const store = readStore();
+  const envId = (process.env.PAYNOW_INTEGRATION_ID || '').trim();
+  const envKey = (process.env.PAYNOW_INTEGRATION_KEY || '').trim();
+  const savedId = (store.paynowConfig?.integrationId || '').trim();
+  const savedKey = (store.paynowConfig?.integrationKey || '').trim();
+
+  if (envId && envKey) {
+    return { integrationId: envId, integrationKey: envKey, credentialSource: 'env' };
+  }
+  if (savedId && savedKey) {
+    return { integrationId: savedId, integrationKey: savedKey, credentialSource: 'saved' };
+  }
+  return { integrationId: '', integrationKey: '', credentialSource: 'none' };
+}
+
+export function savePaynowCredentialsOnServer(
+  params: { integrationId: string; integrationKey: string },
+  actorLabel: string
+): void {
+  const integrationId = String(params.integrationId || '').trim().slice(0, 64);
+  const integrationKey = String(params.integrationKey || '').trim().slice(0, 128);
+  if (!integrationId || !integrationKey) {
+    throw new HttpError(400, 'Both Paynow Integration ID and Integration Key are required.');
+  }
+  const store = readStore();
+  store.paynowConfig = { integrationId, integrationKey };
+  appendLogInternal(
+    store,
+    'PAYNOW_CREDENTIALS_UPDATED',
+    `${actorLabel} updated Paynow Zimbabwe integration credentials.`,
+    'info'
+  );
+  writeStore(store);
 }
 
 export function getPublicStoreOverlay(): {
@@ -1040,14 +1201,10 @@ export function getPublicStoreOverlay(): {
   wooLastSyncAt: string | null;
 } {
   const store = readStore();
-  const rawWooUrl = (process.env.WOOCOMMERCE_STORE_URL || '').trim();
-  const hasWooCreds = Boolean(
-    rawWooUrl &&
-      (process.env.WOOCOMMERCE_CONSUMER_KEY || '').trim() &&
-      (process.env.WOOCOMMERCE_CONSUMER_SECRET || '').trim()
-  );
-  const parsedWoo = rawWooUrl ? parseValidatedWooBaseUrl(rawWooUrl) : null;
+  const creds = getEffectiveWooCredentialsConfig();
+  const parsedWoo = creds.storeUrl ? parseValidatedWooBaseUrl(creds.storeUrl) : null;
   const wooStoreHost = parsedWoo?.host ?? null;
+  const hasWooCreds = Boolean(wooStoreHost && creds.consumerKey && creds.consumerSecret);
   const linkedSet = new Set<string>(Object.keys(store.wooSync.productLinks || {}));
   for (const prod of store.createdProducts) {
     if (prod.id.startsWith('offside-woo-')) {
@@ -1060,7 +1217,7 @@ export function getPublicStoreOverlay(): {
     deletedProductIds: store.deletedProductIds,
     commerceConfig: store.commerceConfig,
     wooLinkedProductIds: Array.from(linkedSet),
-    wooConfigured: Boolean(hasWooCreds && wooStoreHost),
+    wooConfigured: Boolean(hasWooCreds || wooStoreHost),
     wooStoreHost,
     wooLastSyncAt: store.wooSync.lastSyncAt,
   };

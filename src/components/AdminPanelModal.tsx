@@ -42,6 +42,9 @@ import {
   pullWooProductsApi,
   pushWooProductsApi,
   pullWooOrdersApi,
+  saveWooCommerceCredentialsApi,
+  savePaynowCredentialsApi,
+  fetchPaynowConfigApi,
   type PublicStoreOverlay,
 } from '../services/authApi';
 import {
@@ -396,12 +399,23 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [wooStatus, setWooStatus] = useState<WooCommerceStatus | null>(null);
   const [isLoadingWoo, setIsLoadingWoo] = useState(false);
   const [wooBusyAction, setWooBusyAction] = useState<
-    'test' | 'pull_products' | 'push_products' | 'pull_orders' | 'settings' | null
+    'test' | 'pull_products' | 'push_products' | 'pull_orders' | 'settings' | 'credentials' | 'paynow' | null
   >(null);
   const [wooTestResult, setWooTestResult] = useState<WooCommerceTestResult | null>(null);
   const [wooNotice, setWooNotice] = useState<string | null>(null);
   const [wooError, setWooError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [showWooCredsForm, setShowWooCredsForm] = useState(false);
+  const [wooStoreUrlDraft, setWooStoreUrlDraft] = useState('https://store.offsideapparell.com');
+  const [wooConsumerKeyDraft, setWooConsumerKeyDraft] = useState('');
+  const [wooConsumerSecretDraft, setWooConsumerSecretDraft] = useState('');
+  const [wooWebhookSecretDraft, setWooWebhookSecretDraft] = useState('');
+  const [paynowConfiguredStatus, setPaynowConfiguredStatus] = useState<{
+    configured: boolean;
+    source?: 'env' | 'saved' | 'none';
+  } | null>(null);
+  const [paynowIdDraft, setPaynowIdDraft] = useState('');
+  const [paynowKeyDraft, setPaynowKeyDraft] = useState('');
 
   // Keep draft stock rows synced with live Firestore products
   useEffect(() => {
@@ -523,8 +537,23 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setIsLoadingWoo(true);
     setWooError(null);
     try {
-      const status = await fetchWooCommerceStatusApi(token);
+      const [status, paynowCfg] = await Promise.all([
+        fetchWooCommerceStatusApi(token),
+        fetchPaynowConfigApi().catch(() => null),
+      ]);
       setWooStatus(status);
+      if (status.storeUrl) {
+        setWooStoreUrlDraft(status.storeUrl);
+      }
+      if (!status.configured) {
+        setShowWooCredsForm(true);
+      }
+      if (paynowCfg) {
+        setPaynowConfiguredStatus({
+          configured: paynowCfg.configured,
+          source: paynowCfg.credentialSource,
+        });
+      }
     } catch (err) {
       setWooError(err instanceof Error ? err.message : 'Unable to check WooCommerce status.');
     } finally {
@@ -4075,22 +4104,36 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           <span className="text-[#52525b]">·</span>
                           <span
                             className={`text-xs font-medium ${
-                              wooStatus?.configured ? 'text-emerald-400' : 'text-amber-300'
+                              wooStatus?.configured
+                                ? 'text-emerald-400'
+                                : wooStatus?.publicSyncActive
+                                ? 'text-sky-300'
+                                : 'text-amber-300'
                             }`}
                           >
                             {isLoadingWoo
                               ? 'Checking connection...'
                               : wooStatus?.configured
                               ? `Connected (${wooStatus.storeHost})`
+                              : wooStatus?.publicSyncActive
+                              ? `Public Store API active (${wooStatus.storeHost})`
                               : 'Credentials not configured'}
                           </span>
                         </div>
                         <p className="text-xs text-[#9a9aa0] mt-0.5">
-                          Two-way product catalog, stock, and order synchronization via WooCommerce REST API v3 and signed webhooks.
+                          Two-way product catalog, stock, and order synchronization via WooCommerce REST API v3 and Store API.
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowWooCredsForm((v) => !v)}
+                          className={secondaryBtnClass}
+                        >
+                          <Key className="w-3.5 h-3.5" />
+                          <span>{showWooCredsForm ? 'Hide API keys' : 'API settings'}</span>
+                        </button>
                         <button
                           type="button"
                           onClick={async () => {
@@ -4112,7 +4155,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               setWooBusyAction(null);
                             }
                           }}
-                          disabled={wooBusyAction !== null || !wooStatus?.configured}
+                          disabled={
+                            wooBusyAction !== null ||
+                            (!wooStatus?.configured && !wooStatus?.publicSyncActive)
+                          }
                           className={`${secondaryBtnClass} disabled:opacity-50 disabled:cursor-not-allowed`}
                         >
                           <Link2 className="w-3.5 h-3.5" />
@@ -4121,15 +4167,211 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </div>
                     </div>
 
-                    {wooStatus && !wooStatus.configured && (
-                      <div className="p-3.5 bg-[#141416] border border-[#2c2c31] rounded-lg text-[#d4d4d8] space-y-1.5">
-                        <p className="font-medium text-white">Server secret configuration required</p>
-                        <p className="text-[#9a9aa0] leading-relaxed">
-                          Add <span className="font-mono text-white">WOOCOMMERCE_STORE_URL</span> (HTTPS store origin),{' '}
-                          <span className="font-mono text-white">WOOCOMMERCE_CONSUMER_KEY</span>,{' '}
-                          <span className="font-mono text-white">WOOCOMMERCE_CONSUMER_SECRET</span>, and{' '}
-                          <span className="font-mono text-white">WOOCOMMERCE_WEBHOOK_SECRET</span> in your server environment secrets to activate live WooCommerce synchronization.
-                        </p>
+                    {(showWooCredsForm || (wooStatus && !wooStatus.configured)) && (
+                      <div className="p-4 bg-[#141416] border border-[#2c2c31] rounded-lg text-[#d4d4d8] space-y-4">
+                        <div className="space-y-1">
+                          <p className="font-medium text-white">
+                            Live WooCommerce API Connection (Environment or Saved Server Config)
+                          </p>
+                          <p className="text-[#9a9aa0] leading-relaxed">
+                            When exported from GitHub without environment secrets, save your store URL and WooCommerce REST API keys here. Secrets are stored strictly server-side and never exposed to storefront browsers.
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                              WooCommerce Store URL
+                            </label>
+                            <input
+                              type="url"
+                              value={wooStoreUrlDraft}
+                              onChange={(e) => setWooStoreUrlDraft(e.target.value)}
+                              placeholder="https://store.offsideapparell.com"
+                              className={inputClass}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                              Webhook Secret (Optional)
+                            </label>
+                            <input
+                              type="password"
+                              value={wooWebhookSecretDraft}
+                              onChange={(e) => setWooWebhookSecretDraft(e.target.value)}
+                              placeholder="Leave blank to keep existing"
+                              className={`${inputClass} font-mono`}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                              Consumer Key (ck_...)
+                            </label>
+                            <input
+                              type="password"
+                              value={wooConsumerKeyDraft}
+                              onChange={(e) => setWooConsumerKeyDraft(e.target.value)}
+                              placeholder={wooStatus?.configured ? 'Saved (enter new key to replace)' : 'ck_...'}
+                              className={`${inputClass} font-mono`}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                              Consumer Secret (cs_...)
+                            </label>
+                            <input
+                              type="password"
+                              value={wooConsumerSecretDraft}
+                              onChange={(e) => setWooConsumerSecretDraft(e.target.value)}
+                              placeholder={wooStatus?.configured ? 'Saved (enter new secret to replace)' : 'cs_...'}
+                              className={`${inputClass} font-mono`}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-[#71717a]">
+                            Source:{' '}
+                            {wooStatus?.credentialSource === 'env'
+                              ? 'Server environment secrets'
+                              : wooStatus?.credentialSource === 'saved'
+                              ? 'Saved server configuration'
+                              : 'Public Store API fallback'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={wooBusyAction !== null || !wooStoreUrlDraft.trim()}
+                            onClick={async () => {
+                              const token = await resolveOpsToken();
+                              if (!token) return;
+                              setWooBusyAction('credentials');
+                              setWooError(null);
+                              setWooNotice(null);
+                              try {
+                                const payload: {
+                                  storeUrl?: string;
+                                  consumerKey?: string;
+                                  consumerSecret?: string;
+                                  webhookSecret?: string;
+                                } = {
+                                  storeUrl: wooStoreUrlDraft.trim(),
+                                };
+                                if (wooConsumerKeyDraft.trim()) {
+                                  payload.consumerKey = wooConsumerKeyDraft.trim();
+                                }
+                                if (wooConsumerSecretDraft.trim()) {
+                                  payload.consumerSecret = wooConsumerSecretDraft.trim();
+                                }
+                                if (wooWebhookSecretDraft.trim()) {
+                                  payload.webhookSecret = wooWebhookSecretDraft.trim();
+                                }
+                                const res = await saveWooCommerceCredentialsApi(token, payload);
+                                setWooStatus(res.status);
+                                setWooConsumerKeyDraft('');
+                                setWooConsumerSecretDraft('');
+                                setWooWebhookSecretDraft('');
+                                setWooNotice(
+                                  `WooCommerce API settings saved for ${res.status.storeHost || wooStoreUrlDraft.trim()}.`
+                                );
+                              } catch (err) {
+                                setWooError(
+                                  err instanceof Error ? err.message : 'Failed to save WooCommerce credentials.'
+                                );
+                              } finally {
+                                setWooBusyAction(null);
+                              }
+                            }}
+                            className={`${primaryBtnClass} disabled:opacity-50 disabled:cursor-not-allowed`}
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>
+                              {wooBusyAction === 'credentials' ? 'Saving...' : 'Save WooCommerce API'}
+                            </span>
+                          </button>
+                        </div>
+
+                        <div className="pt-3 border-t border-[#26262b] space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-white">
+                              Paynow Zimbabwe API Credentials
+                            </span>
+                            <span
+                              className={`text-[11px] font-medium ${
+                                paynowConfiguredStatus?.configured ? 'text-emerald-400' : 'text-amber-300'
+                              }`}
+                            >
+                              {paynowConfiguredStatus?.configured
+                                ? `Active (${paynowConfiguredStatus.source === 'saved' ? 'Saved' : 'Env'})`
+                                : 'Not configured'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                            <div>
+                              <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                                Integration ID
+                              </label>
+                              <input
+                                type="text"
+                                value={paynowIdDraft}
+                                onChange={(e) => setPaynowIdDraft(e.target.value)}
+                                placeholder="e.g. 28323"
+                                className={`${inputClass} font-mono`}
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                                Integration Key
+                              </label>
+                              <input
+                                type="password"
+                                value={paynowKeyDraft}
+                                onChange={(e) => setPaynowKeyDraft(e.target.value)}
+                                placeholder="Integration UUID Key"
+                                className={`${inputClass} font-mono`}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              disabled={
+                                wooBusyAction !== null ||
+                                !paynowIdDraft.trim() ||
+                                !paynowKeyDraft.trim()
+                              }
+                              onClick={async () => {
+                                const token = await resolveOpsToken();
+                                if (!token) return;
+                                setWooBusyAction('paynow');
+                                setWooError(null);
+                                setWooNotice(null);
+                                try {
+                                  const res = await savePaynowCredentialsApi(token, {
+                                    integrationId: paynowIdDraft.trim(),
+                                    integrationKey: paynowKeyDraft.trim(),
+                                  });
+                                  setPaynowConfiguredStatus({
+                                    configured: res.status.configured,
+                                    source: res.status.credentialSource,
+                                  });
+                                  setPaynowIdDraft('');
+                                  setPaynowKeyDraft('');
+                                  setWooNotice('Paynow Zimbabwe credentials saved to server.');
+                                } catch (err) {
+                                  setWooError(
+                                    err instanceof Error ? err.message : 'Failed to save Paynow credentials.'
+                                  );
+                                } finally {
+                                  setWooBusyAction(null);
+                                }
+                              }}
+                              className={`${secondaryBtnClass} justify-center disabled:opacity-50 disabled:cursor-not-allowed`}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              <span>
+                                {wooBusyAction === 'paynow' ? 'Saving...' : 'Save Paynow Keys'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     )}
 
@@ -4209,7 +4451,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                             setWooBusyAction(null);
                           }
                         }}
-                        disabled={wooBusyAction !== null || !wooStatus?.configured}
+                        disabled={
+                          wooBusyAction !== null ||
+                          (!wooStatus?.configured && !wooStatus?.publicSyncActive)
+                        }
                         className={`${primaryBtnClass} disabled:opacity-50 disabled:cursor-not-allowed`}
                       >
                         <ArrowDownToLine className="w-3.5 h-3.5" />

@@ -237,6 +237,7 @@ export type PaynowPaymentMode = 'web' | 'ecocash' | 'onemoney';
 
 export interface PaynowConfigStatus {
   configured: boolean;
+  credentialSource?: 'env' | 'saved' | 'none';
   modes: PaynowPaymentMode[];
 }
 
@@ -268,7 +269,10 @@ export interface PaynowStatusResult {
 
 export interface WooCommerceStatus {
   configured: boolean;
+  publicSyncActive?: boolean;
+  credentialSource?: 'env' | 'saved' | 'none';
   webhookSecretConfigured: boolean;
+  storeUrl?: string | null;
   storeHost: string | null;
   webhookUrl: string;
   autoSyncOrders: boolean;

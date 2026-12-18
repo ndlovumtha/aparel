@@ -211,10 +211,90 @@ export default function App() {
     }
   }, [cart]);
 
-  // Fetch public catalog overlay from Express server
+  // Fetch public catalog overlay from Express server (with direct WooCommerce Store API fallback for static deploys)
   useEffect(() => {
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const loadDirectWooFallback = async () => {
+      try {
+        const resp = await fetch('https://store.offsideapparell.com/wp-json/wc/store/v1/products?per_page=100');
+        if (!resp.ok) return;
+        const list = (await resp.json()) as Array<{
+          id?: number;
+          name?: string;
+          slug?: string;
+          sku?: string;
+          description?: string;
+          short_description?: string;
+          is_in_stock?: boolean;
+          prices?: { price?: string; regular_price?: string; currency_minor_unit?: number };
+          categories?: { name?: string }[];
+          images?: { src?: string }[];
+        }>;
+        if (!Array.isArray(list) || cancelled) return;
+        const mapped: Product[] = list
+          .filter((w) => typeof w?.id === 'number' && w.name)
+          .map((w) => {
+            const minor = w.prices?.currency_minor_unit ?? 2;
+            const div = Math.pow(10, minor);
+            const price = Math.max(1, Math.round((Number(w.prices?.price || 0) / div) * 100) / 100);
+            const cat = normalizeProductCategory(
+              [...(w.categories || []).map((c) => c.name || ''), w.name || ''].join(' ')
+            );
+            const cleanDesc = (w.description || w.short_description || '')
+              .replace(/<[^>]*>/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            return {
+              id: `offside-woo-${w.id}`,
+              skuCode: (w.sku || `WC-${w.id}`).slice(0, 48),
+              title: String(w.name).slice(0, 120),
+              handle: w.slug || `woo-${w.id}`,
+              tagline: `${cat} Collection`,
+              description:
+                cleanDesc || `Official ${cat} apparel crafted for quality, identity, and everyday wear.`,
+              price,
+              currency: 'USD',
+              category: cat,
+              sizingType: 'apparel_alpha',
+              discipline: 'All',
+              image:
+                w.images?.[0]?.src ||
+                '/src/assets/images/product_stealth_jersey_1793037645515.jpg',
+              detailImage: w.images?.[1]?.src,
+              sizes: ['S', 'M', 'L', 'XL'],
+              colors: [{ name: 'Pitch Carbon', hex: '#0F1115' }],
+              inStock: w.is_in_stock !== false,
+              inventoryQuantity: w.is_in_stock === false ? 0 : 24,
+              stockBySize: { S: 6, M: 6, L: 6, XL: 6 },
+              stockFloor: 8,
+              stockCeiling: 80,
+              weightGsm: 145,
+              fabricSpecs: {
+                composition: 'Performance Technical Knit',
+                treatment: 'Moisture-Wicking Finish',
+                seamType: 'Reinforced Twin-Needle Seam',
+                breathabilityRating: 'Breathable Weave',
+              },
+              athleteFitNotes: 'Standard tailored sizing.',
+              featured: false,
+            };
+          });
+        if (!cancelled && mapped.length > 0) {
+          setStoreOverlay((prev) => ({
+            ...prev,
+            createdProducts: mapped,
+            wooLinkedProductIds: mapped.map((p) => p.id),
+            wooConfigured: true,
+            wooStoreHost: 'store.offsideapparell.com',
+          }));
+        }
+      } catch {
+        // Ignore fallback failure
+      }
+    };
+
     fetchPublicStoreOverlay()
       .then((overlay) => {
         if (cancelled) return;
@@ -226,13 +306,22 @@ export default function App() {
           retryTimer = setTimeout(() => {
             fetchPublicStoreOverlay()
               .then((fresh) => {
-                if (!cancelled) setStoreOverlay(fresh);
+                if (cancelled) return;
+                setStoreOverlay(fresh);
+                if (!fresh.wooLinkedProductIds || fresh.wooLinkedProductIds.length === 0) {
+                  void loadDirectWooFallback();
+                }
               })
-              .catch(() => undefined);
+              .catch(() => {
+                void loadDirectWooFallback();
+              });
           }, 3500);
         }
       })
-      .catch((err) => console.warn('Could not load store overlay:', err));
+      .catch((err) => {
+        console.warn('Could not load store overlay, falling back to public WooCommerce Store API:', err);
+        void loadDirectWooFallback();
+      });
     return () => {
       cancelled = true;
       if (retryTimer) clearTimeout(retryTimer);
