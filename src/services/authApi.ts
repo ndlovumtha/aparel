@@ -534,3 +534,27 @@ export function fetchDatabaseStatsApi(token: string): Promise<ServerDatabaseStat
   return apiJson('/api/store/database/stats', {}, token);
 }
 
+export async function downloadDatabaseExportApi(
+  token: string,
+  format: 'db' | 'sql'
+): Promise<void> {
+  const res = await fetch(resolveApiUrl(`/api/store/database/export?format=${format}`), {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Export failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = format === 'sql' ? 'offside.sql' : 'offside.db';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
+

@@ -47,6 +47,7 @@ import {
   savePaynowCredentialsApi,
   fetchPaynowConfigApi,
   fetchDatabaseStatsApi,
+  downloadDatabaseExportApi,
   type ServerDatabaseStats,
   type PublicStoreOverlay,
 } from '../services/authApi';
@@ -99,6 +100,7 @@ import {
   Copy,
   Link2,
   Database,
+  Download,
 } from 'lucide-react';
 
 interface AdminPanelModalProps {
@@ -424,6 +426,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   // Database Storage Overview state
   const [dbStats, setDbStats] = useState<ServerDatabaseStats | null>(null);
   const [isLoadingDbStats, setIsLoadingDbStats] = useState(false);
+  const [isExportingDb, setIsExportingDb] = useState<'db' | 'sql' | null>(null);
   const [isSyncingFirestoreCatalog, setIsSyncingFirestoreCatalog] = useState(false);
   const [firestoreSyncNotice, setFirestoreSyncNotice] = useState<string | null>(null);
 
@@ -2006,6 +2009,54 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           </span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setIsExportingDb('db');
+                          setFirestoreSyncNotice(null);
+                          try {
+                            await downloadDatabaseExportApi(token, 'db');
+                            setFirestoreSyncNotice('Downloaded standalone SQLite database (offside.db).');
+                          } catch (err) {
+                            setFirestoreSyncNotice(
+                              err instanceof Error ? err.message : 'Unable to export SQLite database.'
+                            );
+                          } finally {
+                            setIsExportingDb(null);
+                          }
+                        }}
+                        disabled={isExportingDb !== null}
+                        className={secondaryBtnClass}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isExportingDb === 'db' ? 'Preparing...' : 'Download .db'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setIsExportingDb('sql');
+                          setFirestoreSyncNotice(null);
+                          try {
+                            await downloadDatabaseExportApi(token, 'sql');
+                            setFirestoreSyncNotice('Downloaded SQL dump file (offside.sql).');
+                          } catch (err) {
+                            setFirestoreSyncNotice(
+                              err instanceof Error ? err.message : 'Unable to export SQL dump.'
+                            );
+                          } finally {
+                            setIsExportingDb(null);
+                          }
+                        }}
+                        disabled={isExportingDb !== null}
+                        className={secondaryBtnClass}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isExportingDb === 'sql' ? 'Preparing...' : 'Download .sql'}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => void loadDatabaseStats()}

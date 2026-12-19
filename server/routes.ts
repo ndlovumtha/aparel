@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import express from 'express';
 import type { Request, Response, NextFunction, Express } from 'express';
+import { dbCreateSqliteBackupFile, dbExportSqlDump } from './database.ts';
 import {
   acknowledgeAlarmOnServer,
   appendSyncLogOnServer,
@@ -572,6 +574,40 @@ export function registerApiRoutes(app: Express): void {
     (_req: AuthenticatedRequest, res: Response) => {
       try {
         res.json(getServerDatabaseStats());
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/store/database/export',
+    requireWooOperator,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const format = String(req.query.format || 'db').toLowerCase();
+        res.setHeader('Cache-Control', 'no-store');
+        if (format === 'sql' || format === 'mysql') {
+          const sql = dbExportSqlDump('mysql');
+          res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="offside.sql"');
+          res.send(sql);
+          return;
+        }
+        if (format === 'sqlite-sql') {
+          const sql = dbExportSqlDump('sqlite');
+          res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+          res.setHeader('Content-Disposition', 'attachment; filename="offside_sqlite.sql"');
+          res.send(sql);
+          return;
+        }
+        const tempFile = dbCreateSqliteBackupFile();
+        res.download(tempFile, 'offside.db', (err) => {
+          fs.unlink(tempFile, () => {});
+          if (err && !res.headersSent) {
+            handleError(res, err);
+          }
+        });
       } catch (err) {
         handleError(res, err);
       }
