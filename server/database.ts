@@ -34,6 +34,7 @@ import {
   MYSQL_SYNC_TABLES,
   readAllTablesFromMysql,
   replaceAllTablesInMysql,
+  testMysqlConnection,
   withMysqlHydrationSuspended,
   type MysqlQueryOp,
   type MysqlStatusSummary,
@@ -110,7 +111,7 @@ export function getDefaultCommerceConfig(): StoreCommerceConfig {
     autoDeductStock: true,
     syncStatus: 'synced',
     lastAuditAt: new Date().toISOString(),
-    itemsCount: 6,
+    itemsCount: 0,
   };
 }
 
@@ -229,6 +230,26 @@ function initSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_products_category ON products(category);
     CREATE INDEX IF NOT EXISTS idx_products_sort ON products(sort_order ASC);
+
+    CREATE TABLE IF NOT EXISTS promotions (
+      id TEXT PRIMARY KEY,
+      badge TEXT NOT NULL,
+      tagline TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      promo_code TEXT NOT NULL,
+      discount_value TEXT NOT NULL,
+      discount_percent REAL NOT NULL DEFAULT 0,
+      valid_until TEXT NOT NULL,
+      image TEXT NOT NULL,
+      highlight_pill TEXT NOT NULL,
+      category_link TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT,
+      updated_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_promotions_sort ON promotions(sort_order ASC);
 
     CREATE TABLE IF NOT EXISTS product_patches (
       product_id TEXT PRIMARY KEY,
@@ -1861,6 +1882,14 @@ export async function dbFlushMysql(): Promise<MysqlStatusSummary> {
   return getMysqlStatus();
 }
 
+export async function dbTestMysqlConnection(): Promise<{
+  ok: boolean;
+  message: string;
+  mysql: MysqlStatusSummary;
+}> {
+  return testMysqlConnection();
+}
+
 export async function initDatabaseBackend(): Promise<void> {
   // Always ensure local SQLite cache is initialized first
   getDb();
@@ -1992,6 +2021,7 @@ export function dbExportMySqlDump(): string {
     'paynow_transactions',
     'product_patches',
     'products',
+    'promotions',
     'rights_profiles',
     'schema_meta',
     'stock_alarms',

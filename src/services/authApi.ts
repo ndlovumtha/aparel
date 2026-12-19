@@ -568,9 +568,11 @@ export async function downloadDatabaseExportApi(
 
 export function syncMysqlDatabaseApi(
   token: string,
-  action: 'pull' | 'push' | 'flush'
+  action: 'test' | 'pull' | 'push' | 'flush'
 ): Promise<{
-  action: 'pull' | 'push' | 'flush';
+  action: 'test' | 'pull' | 'push' | 'flush';
+  ok?: boolean;
+  message?: string;
   pulledRows?: number;
   pushedRows?: number;
   mysql: NonNullable<ServerDatabaseStats['mysql']>;

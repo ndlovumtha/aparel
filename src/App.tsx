@@ -46,6 +46,7 @@ import {
   appendSyncLogInFirestore,
   createOrderInFirestore,
   syncServerCatalogToFirestoreAsAdmin,
+  removeLegacySampleProductsFromFirestoreAsAdmin,
 } from './services/firestore';
 import {
   PublicStoreOverlay,
@@ -86,7 +87,7 @@ import { Zap } from 'lucide-react';
 const CART_STORAGE_KEY = 'offside_apparel_cart';
 
 export default function App() {
-  const [baseProducts, setBaseProducts] = useState<Product[]>(INITIAL_PRODUCTS);
+  const [baseProducts, setBaseProducts] = useState<Product[]>([]);
   const [storeOverlay, setStoreOverlay] = useState<PublicStoreOverlay>({
     createdProducts: [],
     productPatches: {},
@@ -179,7 +180,14 @@ export default function App() {
         ...p,
         category: normalizeProductCategory(p.category),
       }));
-    return [...createdVisible, ...mergedBase];
+    const seenIds = new Set<string>();
+    const combined: Product[] = [];
+    for (const p of [...createdVisible, ...mergedBase]) {
+      if (!p.id || seenIds.has(p.id)) continue;
+      seenIds.add(p.id);
+      combined.push(p);
+    }
+    return combined;
   }, [baseProducts, storeOverlay]);
 
   const combinedOrders = useMemo<CustomerOrderRecord[]>(() => {
@@ -381,6 +389,7 @@ export default function App() {
           setIsFirebaseAdmin(isAdmin);
           if (isAdmin) {
             await seedDatabaseIfEmptyAsAdmin();
+            await removeLegacySampleProductsFromFirestoreAsAdmin();
           }
         } catch (err) {
           console.error('Admin verification check error:', err);

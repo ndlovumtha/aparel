@@ -57,6 +57,7 @@ export const MYSQL_SYNC_TABLES = [
   'rights_profiles',
   'customer_profiles',
   'products',
+  'promotions',
   'product_patches',
   'deleted_products',
   'stock_alarms',
@@ -239,6 +240,27 @@ export const MYSQL_SCHEMA_DDL: readonly string[] = [
   KEY \`idx_products_sort\` (\`sort_order\`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
+  `CREATE TABLE IF NOT EXISTS \`promotions\` (
+  \`id\` VARCHAR(128) NOT NULL,
+  \`badge\` VARCHAR(120) NOT NULL,
+  \`tagline\` VARCHAR(160) NOT NULL,
+  \`title\` VARCHAR(191) NOT NULL,
+  \`description\` TEXT NOT NULL,
+  \`promo_code\` VARCHAR(64) NOT NULL,
+  \`discount_value\` VARCHAR(64) NOT NULL,
+  \`discount_percent\` DOUBLE NOT NULL DEFAULT 0,
+  \`valid_until\` VARCHAR(160) NOT NULL,
+  \`image\` TEXT NOT NULL,
+  \`highlight_pill\` VARCHAR(120) NOT NULL,
+  \`category_link\` VARCHAR(120) NOT NULL,
+  \`active\` TINYINT(1) NOT NULL DEFAULT 1,
+  \`sort_order\` INT NOT NULL DEFAULT 0,
+  \`created_at\` VARCHAR(64) NULL,
+  \`updated_at\` VARCHAR(64) NULL,
+  PRIMARY KEY (\`id\`),
+  KEY \`idx_promotions_sort\` (\`sort_order\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
   `CREATE TABLE IF NOT EXISTS \`rights_profiles\` (
   \`id\` VARCHAR(128) NOT NULL,
   \`name\` VARCHAR(191) NOT NULL,
@@ -344,9 +366,27 @@ let writeChain: Promise<void> = Promise.resolve();
 let hydratingDepth = 0;
 
 function sanitizeErrorMessage(err: unknown): string {
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
   const raw = err instanceof Error ? err.message : String(err || 'MySQL error');
-  // Strip any accidental connection strings or password segments
-  return raw.replace(/mysql2?:\/\/[^\s]+/gi, 'mysql://[redacted]').slice(0, 240);
+  const clean = raw.replace(/mysql2?:\/\/[^\s]+/gi, 'mysql://[redacted]').slice(0, 180);
+
+  switch (code) {
+    case 'ENOTFOUND':
+    case 'EAI_AGAIN':
+      return `${clean} (Check MYSQL_HOST — on GoDaddy cPanel hosting try "localhost" or "127.0.0.1".)`;
+    case 'ECONNREFUSED':
+    case 'ETIMEDOUT':
+      return `${clean} (Port 3306 blocked or unreachable — whitelist your app server IP in cPanel → Remote MySQL, or use "localhost" if hosted on the same server.)`;
+    case 'ER_ACCESS_DENIED_ERROR':
+      return `${clean} (Check MYSQL_USER / MYSQL_PASSWORD and assign ALL PRIVILEGES to the database in cPanel → MySQL Databases.)`;
+    case 'ER_BAD_DB_ERROR':
+      return `${clean} (Database not found — on cPanel include your account prefix, e.g. cpuser_offside.)`;
+    case 'ECONNRESET':
+      return `${clean} (Connection dropped by MySQL host — verify MYSQL_SSL setting and Remote MySQL allowlist.)`;
+    default:
+      return clean;
+  }
 }
 
 function parseSslOption(rawFlag: string | undefined): { rejectUnauthorized: boolean } | undefined {
@@ -631,6 +671,55 @@ export async function replaceAllTablesInMysql(
       // Ignore cleanup error
     }
     conn.release();
+  }
+}
+
+export async function testMysqlConnection(): Promise<{
+  ok: boolean;
+  message: string;
+  mysql: MysqlStatusSummary;
+}> {
+  const cfg = resolveMysqlConfig();
+  if (!cfg) {
+    return {
+      ok: false,
+      message:
+        'MySQL environment variables are not set. Add MYSQL_HOST, MYSQL_PORT (3306), MYSQL_DATABASE, MYSQL_USER, and MYSQL_PASSWORD in your host dashboard.',
+      mysql: getMysqlStatus(),
+    };
+  }
+  const activePool = await connectMysqlPool();
+  if (!activePool) {
+    const status = getMysqlStatus();
+    return {
+      ok: false,
+      message: status.lastError || 'Unable to connect to cPanel MySQL.',
+      mysql: status,
+    };
+  }
+  try {
+    const conn = await activePool.getConnection();
+    try {
+      await conn.ping();
+    } finally {
+      conn.release();
+    }
+    statusState = 'connected';
+    lastSyncedAt = new Date().toISOString();
+    lastError = null;
+    return {
+      ok: true,
+      message: `Connected to cPanel MySQL (${cfg.host}:${cfg.port}/${cfg.database}).`,
+      mysql: getMysqlStatus(),
+    };
+  } catch (err) {
+    statusState = 'error';
+    lastError = sanitizeErrorMessage(err);
+    return {
+      ok: false,
+      message: lastError,
+      mysql: getMysqlStatus(),
+    };
   }
 }
 

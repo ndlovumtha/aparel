@@ -428,7 +428,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [dbStats, setDbStats] = useState<ServerDatabaseStats | null>(null);
   const [isLoadingDbStats, setIsLoadingDbStats] = useState(false);
   const [isExportingDb, setIsExportingDb] = useState<'db' | 'sql' | null>(null);
-  const [isSyncingMysql, setIsSyncingMysql] = useState<'pull' | 'push' | null>(null);
+  const [isSyncingMysql, setIsSyncingMysql] = useState<'test' | 'pull' | 'push' | null>(null);
   const [isSyncingFirestoreCatalog, setIsSyncingFirestoreCatalog] = useState(false);
   const [firestoreSyncNotice, setFirestoreSyncNotice] = useState<string | null>(null);
 
@@ -1980,6 +1980,38 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setIsSyncingMysql('test');
+                          setFirestoreSyncNotice(null);
+                          try {
+                            const res = await syncMysqlDatabaseApi(token, 'test');
+                            setDbStats(res.stats);
+                            setFirestoreSyncNotice(
+                              res.message ||
+                                (res.ok
+                                  ? 'Connected to cPanel MySQL.'
+                                  : 'MySQL connection check failed.')
+                            );
+                          } catch (err) {
+                            setFirestoreSyncNotice(
+                              err instanceof Error ? err.message : 'Unable to test MySQL connection.'
+                            );
+                          } finally {
+                            setIsSyncingMysql(null);
+                          }
+                        }}
+                        disabled={isSyncingMysql !== null}
+                        className={secondaryBtnClass}
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${isSyncingMysql === 'test' ? 'animate-spin' : ''}`}
+                        />
+                        <span>{isSyncingMysql === 'test' ? 'Testing...' : 'Test MySQL'}</span>
+                      </button>
                       {dbStats?.mysql?.configured && (
                         <>
                           <button
@@ -4452,6 +4484,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           <p className="text-[#9a9aa0] leading-relaxed">
                             When exported from GitHub without environment secrets, save your store URL and WooCommerce REST API keys here. Secrets are stored strictly server-side and never exposed to storefront browsers.
                           </p>
+                          {!wooStatus?.configured && (
+                            <p className="text-amber-300 leading-relaxed pt-1">
+                              Products can load via the Public Store API without keys, but fetching Orders requires your WooCommerce Consumer Key (ck_...) and Consumer Secret (cs_...) with Read/Write permissions.
+                            </p>
+                          )}
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

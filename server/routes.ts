@@ -7,6 +7,7 @@ import {
   dbFlushMysql,
   dbPullFromMysql,
   dbPushToMysql,
+  dbTestMysqlConnection,
 } from './database.ts';
 import {
   acknowledgeAlarmOnServer,
@@ -638,6 +639,11 @@ export function registerApiRoutes(app: Express): void {
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const action = String(req.body?.action || 'flush').toLowerCase();
+        if (action === 'test') {
+          const result = await dbTestMysqlConnection();
+          res.json({ action: 'test', ...result, stats: getServerDatabaseStats() });
+          return;
+        }
         if (action === 'pull') {
           const result = await dbPullFromMysql();
           res.json({ action: 'pull', ...result, stats: getServerDatabaseStats() });

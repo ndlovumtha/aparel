@@ -48,7 +48,7 @@ export const INITIAL_COMMERCE_LOGS: SyncLogEntry[] = [
       second: '2-digit',
     }),
     event: 'CATALOG_AUDIT_COMPLETED',
-    details: `Validated ${INITIAL_PRODUCTS.length} technical apparel SKUs across per-size warehouse stock maps.`,
+    details: 'Catalog synced for live WooCommerce and admin-created SKUs.',
     status: 'success',
   },
   {

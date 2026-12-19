@@ -45,7 +45,7 @@ import {
   OrderPrivateShippingInfo,
 } from '../types/store';
 export type { CustomerOrderItem, CustomerOrderRecord, OrderPrivateShippingInfo };
-import { INITIAL_PRODUCTS } from '../data/products';
+import { INITIAL_PRODUCTS, LEGACY_SAMPLE_PRODUCT_IDS } from '../data/products';
 import { calculateOrderTotals, DEFAULT_COMMERCE_CONFIG } from './ecommerce';
 import {
   DEFAULT_STOCK_CEILING,
@@ -257,10 +257,13 @@ export function subscribeToProducts(
     collection(db, path),
     (snapshot) => {
       if (snapshot.empty) {
-        onData(INITIAL_PRODUCTS, false);
+        onData([], false);
         return;
       }
-      const list: Product[] = snapshot.docs.map((d) => {
+      const legacySampleSet = new Set(LEGACY_SAMPLE_PRODUCT_IDS);
+      const list: Product[] = snapshot.docs
+        .filter((d) => !legacySampleSet.has(d.id))
+        .map((d) => {
         const data = d.data();
         const sizes = sanitizeSizes(data.sizes);
         const rawStockMap =
@@ -366,55 +369,6 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
     const batch = writeBatch(db);
     let hasWrites = false;
 
-    if (prodSnap.empty) {
-      hasWrites = true;
-      for (const p of INITIAL_PRODUCTS) {
-        const cleanSizes = sanitizeSizes(p.sizes);
-        const stockMap = sanitizeStockBySize(cleanSizes, p.stockBySize, p.inventoryQuantity);
-        const totalQty = getTotalFromStockMap(cleanSizes, stockMap);
-        const floor = getProductFloor(p);
-        const ceiling = Math.max(floor, getProductCeiling(p));
-
-        const payload: Record<string, unknown> = {
-          skuCode: clampStr(p.skuCode, 128),
-          title: clampStr(p.title, 120),
-          handle: toHandle(p.handle),
-          tagline: clampStr(p.tagline, 160),
-          description: clampStr(p.description, 2000),
-          price: Number(p.price),
-          currency: 'USD',
-          category: p.category,
-          discipline: p.discipline,
-          image: clampStr(p.image, 500),
-          sizes: cleanSizes,
-          colors: sanitizeColors(p.colors),
-          inStock: totalQty > 0,
-          inventoryQuantity: totalQty,
-          stockBySize: stockMap,
-          stockFloor: floor,
-          stockCeiling: ceiling,
-          weightGsm: p.weightGsm,
-          fabricSpecs: {
-            composition: clampStr(p.fabricSpecs.composition, 240),
-            treatment: clampStr(p.fabricSpecs.treatment, 240),
-            seamType: clampStr(p.fabricSpecs.seamType, 240),
-            breathabilityRating: clampStr(p.fabricSpecs.breathabilityRating, 160),
-          },
-          athleteFitNotes: clampStr(p.athleteFitNotes, 600),
-          featured: Boolean(p.featured),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (typeof p.compareAtPrice === 'number') {
-          payload.compareAtPrice = p.compareAtPrice;
-        }
-        if (p.detailImage) {
-          payload.detailImage = clampStr(p.detailImage, 500);
-        }
-        batch.set(doc(db, 'products', toSafeId(p.id)), payload);
-      }
-    }
-
     if (promoSnap.empty) {
       hasWrites = true;
       for (const pr of INITIAL_PROMOTIONS) {
@@ -450,7 +404,7 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
         autoDeductStock: DEFAULT_COMMERCE_CONFIG.autoDeductStock,
         syncStatus: 'synced',
         lastAuditAt: new Date().toISOString(),
-        itemsCount: INITIAL_PRODUCTS.length,
+        itemsCount: prodSnap.size,
         updatedAt: serverTimestamp(),
       });
     }
@@ -458,8 +412,8 @@ export async function seedDatabaseIfEmptyAsAdmin(): Promise<boolean> {
     if (hasWrites) {
       await batch.commit();
       await appendSyncLogInFirestore({
-        event: 'FIRESTORE_CATALOG_SEEDED',
-        details: `Initialized Firestore database with ${INITIAL_PRODUCTS.length} products and ${INITIAL_PROMOTIONS.length} promotions.`,
+        event: 'FIRESTORE_CONFIG_INITIALIZED',
+        details: `Initialized Firestore configuration and ${INITIAL_PROMOTIONS.length} promotions (catalog populated from WooCommerce).`,
         status: 'success',
       });
     }
@@ -1855,5 +1809,31 @@ export async function syncServerCatalogToFirestoreAsAdmin(
     return syncedCount;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'products');
+  }
+}
+
+export async function removeLegacySampleProductsFromFirestoreAsAdmin(): Promise<number> {
+  const user = auth.currentUser;
+  if (!user || !(await checkIsUserAdmin(user))) return 0;
+
+  try {
+    const legacySet = new Set(LEGACY_SAMPLE_PRODUCT_IDS);
+    const prodSnap = await getDocs(collection(db, 'products'));
+    const toDelete = prodSnap.docs.filter((d) => legacySet.has(d.id));
+    if (toDelete.length === 0) return 0;
+
+    const batch = writeBatch(db);
+    for (const d of toDelete) {
+      batch.delete(doc(db, 'products', d.id));
+    }
+    await batch.commit();
+    await appendSyncLogInFirestore({
+      event: 'FIRESTORE_SAMPLES_REMOVED',
+      details: `Removed ${toDelete.length} non-WooCommerce sample product documents from Firestore.`,
+      status: 'info',
+    });
+    return toDelete.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'products');
   }
 }
