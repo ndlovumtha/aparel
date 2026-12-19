@@ -497,6 +497,15 @@ export interface ServerDatabaseStats {
   status: 'connected';
   migratedFromJson: boolean;
   lastUpdatedAt: string;
+  mysql?: {
+    configured: boolean;
+    status: 'not_configured' | 'connecting' | 'connected' | 'error';
+    host: string | null;
+    database: string | null;
+    pendingWrites: number;
+    lastSyncedAt: string | null;
+    lastError: string | null;
+  };
   tableCounts: {
     users: number;
     customerProfiles: number;
@@ -557,4 +566,19 @@ export async function downloadDatabaseExportApi(
   URL.revokeObjectURL(objectUrl);
 }
 
-
+export function syncMysqlDatabaseApi(
+  token: string,
+  action: 'pull' | 'push' | 'flush'
+): Promise<{
+  action: 'pull' | 'push' | 'flush';
+  pulledRows?: number;
+  pushedRows?: number;
+  mysql: NonNullable<ServerDatabaseStats['mysql']>;
+  stats: ServerDatabaseStats;
+}> {
+  return apiJson(
+    '/api/store/database/mysql/sync',
+    { method: 'POST', body: JSON.stringify({ action }) },
+    token
+  );
+}

@@ -6,11 +6,15 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { registerApiRoutes } from './server/routes.ts';
+import { initDatabaseBackend } from './server/database.ts';
+import { closeMysqlPool } from './server/mysqlSync.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
+  await initDatabaseBackend();
+
   const app = express();
   const httpServer = http.createServer(app);
   const port = Number(process.env.PORT) || 3000;
@@ -42,6 +46,21 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  let shuttingDown = false;
+  const handleShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    httpServer.close();
+    await closeMysqlPool();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => {
+    void handleShutdown();
+  });
+  process.on('SIGINT', () => {
+    void handleShutdown();
+  });
 
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Server listening on port ${port}`);

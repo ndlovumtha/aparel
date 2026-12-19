@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import express from 'express';
 import type { Request, Response, NextFunction, Express } from 'express';
-import { dbCreateSqliteBackupFile, dbExportSqlDump } from './database.ts';
+import {
+  dbCreateSqliteBackupFile,
+  dbExportSqlDump,
+  dbFlushMysql,
+  dbPullFromMysql,
+  dbPushToMysql,
+} from './database.ts';
 import {
   acknowledgeAlarmOnServer,
   appendSyncLogOnServer,
@@ -334,7 +340,19 @@ export function registerApiRoutes(app: Express): void {
   app.get('/api/health', (_req: Request, res: Response) => {
     try {
       const dbStats = getServerDatabaseStats();
-      res.json({ status: 'ok', database: dbStats.engine, storageStatus: dbStats.status });
+      res.json({
+        status: 'ok',
+        database: dbStats.engine,
+        storageStatus: dbStats.status,
+        mysql: dbStats.mysql
+          ? {
+              configured: dbStats.mysql.configured,
+              status: dbStats.mysql.status,
+              pendingWrites: dbStats.mysql.pendingWrites,
+              lastSyncedAt: dbStats.mysql.lastSyncedAt,
+            }
+          : undefined,
+      });
     } catch {
       res.status(500).json({ status: 'error', database: 'unavailable' });
     }
@@ -608,6 +626,30 @@ export function registerApiRoutes(app: Express): void {
             handleError(res, err);
           }
         });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/store/database/mysql/sync',
+    requireWooOperator,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const action = String(req.body?.action || 'flush').toLowerCase();
+        if (action === 'pull') {
+          const result = await dbPullFromMysql();
+          res.json({ action: 'pull', ...result, stats: getServerDatabaseStats() });
+          return;
+        }
+        if (action === 'push') {
+          const result = await dbPushToMysql();
+          res.json({ action: 'push', ...result, stats: getServerDatabaseStats() });
+          return;
+        }
+        const mysql = await dbFlushMysql();
+        res.json({ action: 'flush', mysql, stats: getServerDatabaseStats() });
       } catch (err) {
         handleError(res, err);
       }

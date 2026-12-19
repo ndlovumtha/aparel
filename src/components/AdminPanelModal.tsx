@@ -48,6 +48,7 @@ import {
   fetchPaynowConfigApi,
   fetchDatabaseStatsApi,
   downloadDatabaseExportApi,
+  syncMysqlDatabaseApi,
   type ServerDatabaseStats,
   type PublicStoreOverlay,
 } from '../services/authApi';
@@ -427,6 +428,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [dbStats, setDbStats] = useState<ServerDatabaseStats | null>(null);
   const [isLoadingDbStats, setIsLoadingDbStats] = useState(false);
   const [isExportingDb, setIsExportingDb] = useState<'db' | 'sql' | null>(null);
+  const [isSyncingMysql, setIsSyncingMysql] = useState<'pull' | 'push' | null>(null);
   const [isSyncingFirestoreCatalog, setIsSyncingFirestoreCatalog] = useState(false);
   const [firestoreSyncNotice, setFirestoreSyncNotice] = useState<string | null>(null);
 
@@ -568,6 +570,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         });
       }
     } catch (err) {
+      setShowWooCredsForm(true);
       setWooError(err instanceof Error ? err.message : 'Unable to check WooCommerce status.');
     } finally {
       setIsLoadingWoo(false);
@@ -1976,7 +1979,69 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {dbStats?.mysql?.configured && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const token = await resolveOpsToken();
+                              if (!token) return;
+                              setIsSyncingMysql('pull');
+                              setFirestoreSyncNotice(null);
+                              try {
+                                const res = await syncMysqlDatabaseApi(token, 'pull');
+                                setDbStats(res.stats);
+                                setFirestoreSyncNotice(
+                                  `Pulled ${res.pulledRows ?? 0} rows from cPanel MySQL (${res.mysql.database || 'database'}).`
+                                );
+                              } catch (err) {
+                                setFirestoreSyncNotice(
+                                  err instanceof Error ? err.message : 'Unable to pull from MySQL.'
+                                );
+                              } finally {
+                                setIsSyncingMysql(null);
+                              }
+                            }}
+                            disabled={isSyncingMysql !== null}
+                            className={secondaryBtnClass}
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${isSyncingMysql === 'pull' ? 'animate-spin' : ''}`}
+                            />
+                            <span>{isSyncingMysql === 'pull' ? 'Pulling...' : 'Pull MySQL'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const token = await resolveOpsToken();
+                              if (!token) return;
+                              setIsSyncingMysql('push');
+                              setFirestoreSyncNotice(null);
+                              try {
+                                const res = await syncMysqlDatabaseApi(token, 'push');
+                                setDbStats(res.stats);
+                                setFirestoreSyncNotice(
+                                  `Pushed ${res.pushedRows ?? 0} rows to cPanel MySQL (${res.mysql.database || 'database'}).`
+                                );
+                              } catch (err) {
+                                setFirestoreSyncNotice(
+                                  err instanceof Error ? err.message : 'Unable to push to MySQL.'
+                                );
+                              } finally {
+                                setIsSyncingMysql(null);
+                              }
+                            }}
+                            disabled={isSyncingMysql !== null}
+                            className={secondaryBtnClass}
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${isSyncingMysql === 'push' ? 'animate-spin' : ''}`}
+                            />
+                            <span>{isSyncingMysql === 'push' ? 'Pushing...' : 'Push MySQL'}</span>
+                          </button>
+                        </>
+                      )}
                       {isFirebaseAdmin && (
                         <button
                           type="button"
@@ -2070,6 +2135,23 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {dbStats?.mysql?.configured && (
+                    <div
+                      className={`p-2.5 rounded-lg border text-xs ${
+                        dbStats.mysql.status === 'connected'
+                          ? 'bg-[#162018] border-emerald-700/40 text-emerald-200'
+                          : 'bg-[#2a1f16] border-amber-700/40 text-amber-200'
+                      }`}
+                    >
+                      cPanel MySQL ({dbStats.mysql.host} / {dbStats.mysql.database}):{' '}
+                      <span className="font-medium capitalize">{dbStats.mysql.status}</span>
+                      {dbStats.mysql.pendingWrites > 0
+                        ? ` · ${dbStats.mysql.pendingWrites} pending writes`
+                        : ''}
+                      {dbStats.mysql.lastError ? ` · ${dbStats.mysql.lastError}` : ''}
+                    </div>
+                  )}
 
                   {firestoreSyncNotice && (
                     <div className="p-2.5 bg-[#1d281f] border border-emerald-700/40 rounded-lg text-emerald-200 text-xs">

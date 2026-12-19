@@ -7,3 +7,6 @@ coverage/
 .env*
 !.env.example
 .data/
+*-shm
+*-wal
+/107.180.113.9*

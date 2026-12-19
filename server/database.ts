@@ -24,11 +24,28 @@ import type {
   WooSyncState,
 } from './authStore.ts';
 
+import {
+  connectMysqlPool,
+  enqueueMysqlOps,
+  enqueueMysqlStatement,
+  flushMysqlQueue,
+  getMysqlStatus,
+  MYSQL_SCHEMA_DDL,
+  MYSQL_SYNC_TABLES,
+  readAllTablesFromMysql,
+  replaceAllTablesInMysql,
+  withMysqlHydrationSuspended,
+  type MysqlQueryOp,
+  type MysqlStatusSummary,
+  type MysqlSyncTableName,
+} from './mysqlSync.ts';
+
 export interface DatabaseStats {
   engine: string;
   status: 'connected';
   migratedFromJson: boolean;
   lastUpdatedAt: string;
+  mysql?: MysqlStatusSummary;
   tableCounts: {
     users: number;
     customerProfiles: number;
@@ -47,14 +64,36 @@ export interface DatabaseStats {
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const LEGACY_JSON_FILE = path.resolve(DATA_DIR, 'store.json');
+let databasePathWarningLogged = false;
+
+function isInvalidSqlitePathTarget(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(lower)) return true; // URLs like mysql:// or https://
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$/.test(raw)) return true; // IPv4 (with optional :port)
+  if (/^\[?[0-9a-f:]+:[0-9a-f:]+\]?(?::\d+)?$/i.test(raw)) return true; // IPv6
+  const hasSeparator = raw.includes('/') || raw.includes('\\');
+  const hasSqliteExt = /\.(db|sqlite|sqlite3)$/i.test(raw);
+  if (!hasSeparator && !hasSqliteExt) {
+    return true; // Bare hostname/token like "localhost" or "db.example.com"
+  }
+  return false;
+}
 
 function resolveDatabasePath(): string {
   const configured = (process.env.DATABASE_PATH || '').trim();
   if (!configured) {
     return path.resolve(DATA_DIR, 'offside.db');
   }
-  const resolved = path.resolve(configured);
-  return resolved;
+  if (isInvalidSqlitePathTarget(configured)) {
+    if (!databasePathWarningLogged) {
+      databasePathWarningLogged = true;
+      console.warn(
+        `[database] Ignoring DATABASE_PATH="${configured}" because it looks like a host/IP/URL instead of a local SQLite file path. Using .data/offside.db (configure MYSQL_HOST/MYSQL_DATABASE/MYSQL_USER/MYSQL_PASSWORD for cPanel MySQL).`
+      );
+    }
+    return path.resolve(DATA_DIR, 'offside.db');
+  }
+  return path.resolve(configured);
 }
 
 let dbInstance: DatabaseSync | null = null;
@@ -605,6 +644,7 @@ export function runInTransaction<T>(fn: () => T): T {
 // ================= INTERNAL WRITE HELPERS =================
 
 function upsertSuperuserInternal(db: DatabaseSync, rec: StoredSuperuserRecord): void {
+  const activeVal = rec.active ? 1 : 0;
   db.prepare(
     `INSERT OR REPLACE INTO superuser_accounts
      (id, username, email, full_name, role, password_hash, salt, active, created_at)
@@ -617,12 +657,22 @@ function upsertSuperuserInternal(db: DatabaseSync, rec: StoredSuperuserRecord): 
     rec.role,
     rec.passwordHash,
     rec.salt,
-    rec.active ? 1 : 0,
+    activeVal,
     rec.createdAt
+  );
+  enqueueMysqlStatement(
+    `REPLACE INTO \`superuser_accounts\`
+     (\`id\`, \`username\`, \`email\`, \`full_name\`, \`role\`, \`password_hash\`, \`salt\`, \`active\`, \`created_at\`)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [rec.id, rec.username, rec.email, rec.fullName, rec.role, rec.passwordHash, rec.salt, activeVal, rec.createdAt]
   );
 }
 
 function upsertUserInternal(db: DatabaseSync, rec: StoredUserRecord): void {
+  const activeVal = rec.active ? 1 : 0;
+  const createdByVal = rec.createdBy ?? null;
+  const permsJson = JSON.stringify(rec.permissions ?? []);
+  const profileNameVal = rec.rightsProfileName ?? null;
   db.prepare(
     `INSERT OR REPLACE INTO users
      (id, username, email, full_name, role, password_hash, salt, active, created_at, created_by, permissions_json, rights_profile_name)
@@ -635,38 +685,51 @@ function upsertUserInternal(db: DatabaseSync, rec: StoredUserRecord): void {
     rec.role,
     rec.passwordHash,
     rec.salt,
-    rec.active ? 1 : 0,
+    activeVal,
     rec.createdAt,
-    rec.createdBy ?? null,
-    JSON.stringify(rec.permissions ?? []),
-    rec.rightsProfileName ?? null
+    createdByVal,
+    permsJson,
+    profileNameVal
+  );
+  enqueueMysqlStatement(
+    `REPLACE INTO \`users\`
+     (\`id\`, \`username\`, \`email\`, \`full_name\`, \`role\`, \`password_hash\`, \`salt\`, \`active\`, \`created_at\`, \`created_by\`, \`permissions_json\`, \`rights_profile_name\`)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      rec.id,
+      rec.username,
+      rec.email,
+      rec.fullName,
+      rec.role,
+      rec.passwordHash,
+      rec.salt,
+      activeVal,
+      rec.createdAt,
+      createdByVal,
+      permsJson,
+      profileNameVal,
+    ]
   );
 }
 
 function upsertRightsProfileInternal(db: DatabaseSync, prof: RightsProfileDefinition): void {
+  const permsJson = JSON.stringify(prof.permissions ?? []);
+  const createdAt = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO rights_profiles
      (id, name, description, permissions_json, created_at)
      VALUES (?, ?, ?, ?, ?)`
-  ).run(
-    prof.id,
-    prof.name,
-    prof.description,
-    JSON.stringify(prof.permissions ?? []),
-    new Date().toISOString()
+  ).run(prof.id, prof.name, prof.description, permsJson, createdAt);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`rights_profiles\`
+     (\`id\`, \`name\`, \`description\`, \`permissions_json\`, \`created_at\`)
+     VALUES (?, ?, ?, ?, ?)`,
+    [prof.id, prof.name, prof.description, permsJson, createdAt]
   );
 }
 
 function upsertProductInternal(db: DatabaseSync, p: Product, sortOrder = Date.now()): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO products (
-      id, sku_code, title, handle, tagline, description, price, compare_at_price,
-      currency, category, sizing_type, discipline, image, detail_image,
-      sizes_json, colors_json, in_stock, inventory_quantity, stock_by_size_json,
-      stock_floor, stock_ceiling, weight_gsm, fabric_specs_json, athlete_fit_notes,
-      featured, sort_order, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+  const params = [
     p.id,
     p.skuCode,
     p.title,
@@ -693,7 +756,26 @@ function upsertProductInternal(db: DatabaseSync, p: Product, sortOrder = Date.no
     p.athleteFitNotes || '',
     p.featured ? 1 : 0,
     sortOrder,
-    new Date().toISOString()
+    new Date().toISOString(),
+  ];
+  db.prepare(
+    `INSERT OR REPLACE INTO products (
+      id, sku_code, title, handle, tagline, description, price, compare_at_price,
+      currency, category, sizing_type, discipline, image, detail_image,
+      sizes_json, colors_json, in_stock, inventory_quantity, stock_by_size_json,
+      stock_floor, stock_ceiling, weight_gsm, fabric_specs_json, athlete_fit_notes,
+      featured, sort_order, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...params);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`products\` (
+      \`id\`, \`sku_code\`, \`title\`, \`handle\`, \`tagline\`, \`description\`, \`price\`, \`compare_at_price\`,
+      \`currency\`, \`category\`, \`sizing_type\`, \`discipline\`, \`image\`, \`detail_image\`,
+      \`sizes_json\`, \`colors_json\`, \`in_stock\`, \`inventory_quantity\`, \`stock_by_size_json\`,
+      \`stock_floor\`, \`stock_ceiling\`, \`weight_gsm\`, \`fabric_specs_json\`, \`athlete_fit_notes\`,
+      \`featured\`, \`sort_order\`, \`updated_at\`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params
   );
 }
 
@@ -702,25 +784,31 @@ function upsertProductPatchInternal(
   productId: string,
   patch: ProductVariantPatch
 ): void {
+  const patchJson = JSON.stringify(patch);
+  const updatedAt = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO product_patches (product_id, patch_json, updated_at)
      VALUES (?, ?, ?)`
-  ).run(productId, JSON.stringify(patch), new Date().toISOString());
+  ).run(productId, patchJson, updatedAt);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`product_patches\` (\`product_id\`, \`patch_json\`, \`updated_at\`) VALUES (?, ?, ?)`,
+    [productId, patchJson, updatedAt]
+  );
 }
 
 function markProductDeletedInternal(db: DatabaseSync, productId: string): void {
+  const deletedAt = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO deleted_products (product_id, deleted_at) VALUES (?, ?)`
-  ).run(productId, new Date().toISOString());
+  ).run(productId, deletedAt);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`deleted_products\` (\`product_id\`, \`deleted_at\`) VALUES (?, ?)`,
+    [productId, deletedAt]
+  );
 }
 
 function insertStockAlarmInternal(db: DatabaseSync, alarm: StockAlarm): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO stock_alarms (
-      id, product_id, product_title, alarm_type, trigger_scope, size,
-      current_quantity, threshold, acknowledged, recipient_email, message, created_at_millis
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+  const params = [
     alarm.id,
     alarm.productId,
     alarm.productTitle,
@@ -732,27 +820,39 @@ function insertStockAlarmInternal(db: DatabaseSync, alarm: StockAlarm): void {
     alarm.acknowledged ? 1 : 0,
     alarm.recipientEmail,
     alarm.message,
-    Number(alarm.createdAtMillis || Date.now())
-  );
+    Number(alarm.createdAtMillis || Date.now()),
+  ];
+  db.prepare(
+    `INSERT OR REPLACE INTO stock_alarms (
+      id, product_id, product_title, alarm_type, trigger_scope, size,
+      current_quantity, threshold, acknowledged, recipient_email, message, created_at_millis
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...params);
   // Keep latest 60 alarms
   db.prepare(
     `DELETE FROM stock_alarms WHERE id NOT IN (
       SELECT id FROM stock_alarms ORDER BY created_at_millis DESC LIMIT 60
     )`
   ).run();
+  enqueueMysqlOps([
+    {
+      sql: `REPLACE INTO \`stock_alarms\` (
+        \`id\`, \`product_id\`, \`product_title\`, \`alarm_type\`, \`trigger_scope\`, \`size\`,
+        \`current_quantity\`, \`threshold\`, \`acknowledged\`, \`recipient_email\`, \`message\`, \`created_at_millis\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params,
+    },
+    {
+      sql: `DELETE FROM \`stock_alarms\` WHERE \`id\` NOT IN (
+        SELECT \`id\` FROM (SELECT \`id\` FROM \`stock_alarms\` ORDER BY \`created_at_millis\` DESC LIMIT 60) AS keep_alarms
+      )`,
+    },
+  ]);
 }
 
 function upsertOrderEntryInternal(db: DatabaseSync, entry: PersistedOrderEntry): void {
   const { order, shipping, tracking } = entry;
-  db.prepare(
-    `INSERT OR REPLACE INTO orders (
-      order_number, user_id, order_ref, order_date, items_json, shipping_method,
-      payment_method, discount_code, discount_percentage, subtotal, discount_amount,
-      shipping_amount, tax_amount, total, estimated_delivery, status,
-      dispatch_courier, tracking_number, dispatch_notes, dispatched_at,
-      stock_deducted, created_at_millis
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+  const orderParams = [
     order.orderNumber,
     order.userId,
     order.orderRef,
@@ -774,15 +874,9 @@ function upsertOrderEntryInternal(db: DatabaseSync, entry: PersistedOrderEntry):
     order.dispatchNotes ?? null,
     order.dispatchedAt ?? null,
     typeof order.stockDeducted === 'boolean' ? (order.stockDeducted ? 1 : 0) : null,
-    Number(order.createdAtMillis || Date.now())
-  );
-
-  db.prepare(
-    `INSERT OR REPLACE INTO order_shipping (
-      order_number, email, first_name, last_name, athlete_id, club_or_team,
-      address, apartment, city, postal_code, country, phone
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+    Number(order.createdAtMillis || Date.now()),
+  ];
+  const shipParams = [
     order.orderNumber,
     shipping.email,
     shipping.firstName,
@@ -794,16 +888,9 @@ function upsertOrderEntryInternal(db: DatabaseSync, entry: PersistedOrderEntry):
     shipping.city,
     shipping.postalCode || '00000',
     shipping.country || 'Zimbabwe',
-    shipping.phone
-  );
-
-  db.prepare(
-    `INSERT OR REPLACE INTO order_tracking (
-      order_number, order_ref, current_status, courier, tracking_number,
-      order_date, estimated_delivery, athlete_name, athlete_id, destination,
-      items_json, checkpoints_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+    shipping.phone,
+  ];
+  const trackParams = [
     order.orderNumber,
     tracking.orderRef || order.orderRef,
     tracking.currentStatus,
@@ -815,18 +902,65 @@ function upsertOrderEntryInternal(db: DatabaseSync, entry: PersistedOrderEntry):
     tracking.athleteId ?? null,
     tracking.destination,
     JSON.stringify(tracking.items ?? []),
-    JSON.stringify(tracking.checkpoints ?? [])
-  );
+    JSON.stringify(tracking.checkpoints ?? []),
+  ];
+
+  db.prepare(
+    `INSERT OR REPLACE INTO orders (
+      order_number, user_id, order_ref, order_date, items_json, shipping_method,
+      payment_method, discount_code, discount_percentage, subtotal, discount_amount,
+      shipping_amount, tax_amount, total, estimated_delivery, status,
+      dispatch_courier, tracking_number, dispatch_notes, dispatched_at,
+      stock_deducted, created_at_millis
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...orderParams);
+
+  db.prepare(
+    `INSERT OR REPLACE INTO order_shipping (
+      order_number, email, first_name, last_name, athlete_id, club_or_team,
+      address, apartment, city, postal_code, country, phone
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...shipParams);
+
+  db.prepare(
+    `INSERT OR REPLACE INTO order_tracking (
+      order_number, order_ref, current_status, courier, tracking_number,
+      order_date, estimated_delivery, athlete_name, athlete_id, destination,
+      items_json, checkpoints_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...trackParams);
+
+  enqueueMysqlOps([
+    {
+      sql: `REPLACE INTO \`orders\` (
+        \`order_number\`, \`user_id\`, \`order_ref\`, \`order_date\`, \`items_json\`, \`shipping_method\`,
+        \`payment_method\`, \`discount_code\`, \`discount_percentage\`, \`subtotal\`, \`discount_amount\`,
+        \`shipping_amount\`, \`tax_amount\`, \`total\`, \`estimated_delivery\`, \`status\`,
+        \`dispatch_courier\`, \`tracking_number\`, \`dispatch_notes\`, \`dispatched_at\`,
+        \`stock_deducted\`, \`created_at_millis\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: orderParams,
+    },
+    {
+      sql: `REPLACE INTO \`order_shipping\` (
+        \`order_number\`, \`email\`, \`first_name\`, \`last_name\`, \`athlete_id\`, \`club_or_team\`,
+        \`address\`, \`apartment\`, \`city\`, \`postal_code\`, \`country\`, \`phone\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: shipParams,
+    },
+    {
+      sql: `REPLACE INTO \`order_tracking\` (
+        \`order_number\`, \`order_ref\`, \`current_status\`, \`courier\`, \`tracking_number\`,
+        \`order_date\`, \`estimated_delivery\`, \`athlete_name\`, \`athlete_id\`, \`destination\`,
+        \`items_json\`, \`checkpoints_json\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: trackParams,
+    },
+  ]);
 }
 
 function saveCommerceConfigInternal(db: DatabaseSync, cfg: StoreCommerceConfig): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO commerce_config (
-      id, store_name, currency, tax_rate_percent, express_shipping_fee,
-      standard_shipping_fee, free_shipping_threshold, auto_deduct_stock,
-      sync_status, last_audit_at, items_count
-    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+  const params = [
     cfg.storeName,
     cfg.currency,
     Number(cfg.taxRatePercent),
@@ -836,7 +970,22 @@ function saveCommerceConfigInternal(db: DatabaseSync, cfg: StoreCommerceConfig):
     cfg.autoDeductStock ? 1 : 0,
     cfg.syncStatus || 'synced',
     cfg.lastAuditAt ?? null,
-    Math.max(0, Math.floor(Number(cfg.itemsCount ?? 0)))
+    Math.max(0, Math.floor(Number(cfg.itemsCount ?? 0))),
+  ];
+  db.prepare(
+    `INSERT OR REPLACE INTO commerce_config (
+      id, store_name, currency, tax_rate_percent, express_shipping_fee,
+      standard_shipping_fee, free_shipping_threshold, auto_deduct_stock,
+      sync_status, last_audit_at, items_count
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...params);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`commerce_config\` (
+      \`id\`, \`store_name\`, \`currency\`, \`tax_rate_percent\`, \`express_shipping_fee\`,
+      \`standard_shipping_fee\`, \`free_shipping_threshold\`, \`auto_deduct_stock\`,
+      \`sync_status\`, \`last_audit_at\`, \`items_count\`
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params
   );
 }
 
@@ -852,33 +1001,34 @@ function appendSyncLogInternal(
       minute: '2-digit',
       second: '2-digit',
     });
+  const createdAtMillis = Date.now();
+  const eventVal = log.event.slice(0, 120);
+  const detailsVal = log.details.slice(0, 500);
   db.prepare(
     `INSERT OR IGNORE INTO sync_logs (id, timestamp, event, details, status, created_at_millis)
      VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(
-    id,
-    timestamp,
-    log.event.slice(0, 120),
-    log.details.slice(0, 500),
-    log.status,
-    Date.now()
-  );
+  ).run(id, timestamp, eventVal, detailsVal, log.status, createdAtMillis);
   // Keep latest 100 audit log entries
   db.prepare(
     `DELETE FROM sync_logs WHERE seq NOT IN (
       SELECT seq FROM sync_logs ORDER BY seq DESC LIMIT 100
     )`
   ).run();
+  enqueueMysqlOps([
+    {
+      sql: `INSERT IGNORE INTO \`sync_logs\` (\`id\`, \`timestamp\`, \`event\`, \`details\`, \`status\`, \`created_at_millis\`) VALUES (?, ?, ?, ?, ?, ?)`,
+      params: [id, timestamp, eventVal, detailsVal, log.status, createdAtMillis],
+    },
+    {
+      sql: `DELETE FROM \`sync_logs\` WHERE \`seq\` NOT IN (
+        SELECT \`seq\` FROM (SELECT \`seq\` FROM \`sync_logs\` ORDER BY \`seq\` DESC LIMIT 100) AS keep_logs
+      )`,
+    },
+  ]);
 }
 
 function upsertPaynowTxInternal(db: DatabaseSync, tx: PaynowTransactionRecord): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO paynow_transactions (
-      reference, user_id, email, mode, phone, amount, currency, poll_url,
-      redirect_url, instructions, status, paid, paynow_reference, consumed,
-      order_number, created_at_millis, updated_at_millis
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+  const params = [
     tx.reference,
     tx.userId,
     tx.email,
@@ -895,16 +1045,41 @@ function upsertPaynowTxInternal(db: DatabaseSync, tx: PaynowTransactionRecord): 
     tx.consumed ? 1 : 0,
     tx.orderNumber ?? null,
     Number(tx.createdAtMillis || Date.now()),
-    Number(tx.updatedAtMillis || Date.now())
+    Number(tx.updatedAtMillis || Date.now()),
+  ];
+  db.prepare(
+    `INSERT OR REPLACE INTO paynow_transactions (
+      reference, user_id, email, mode, phone, amount, currency, poll_url,
+      redirect_url, instructions, status, paid, paynow_reference, consumed,
+      order_number, created_at_millis, updated_at_millis
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(...params);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`paynow_transactions\` (
+      \`reference\`, \`user_id\`, \`email\`, \`mode\`, \`phone\`, \`amount\`, \`currency\`, \`poll_url\`,
+      \`redirect_url\`, \`instructions\`, \`status\`, \`paid\`, \`paynow_reference\`, \`consumed\`,
+      \`order_number\`, \`created_at_millis\`, \`updated_at_millis\`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params
   );
 }
 
 function saveWooSyncSettingsAndLinksInternal(db: DatabaseSync, state: WooSyncState): void {
   const { productLinks, orderLinks, ...settingsOnly } = state;
+  const settingsJson = JSON.stringify(settingsOnly);
+  const updatedAt = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO integration_settings (key, value_json, updated_at)
      VALUES ('woo_sync', ?, ?)`
-  ).run(JSON.stringify(settingsOnly), new Date().toISOString());
+  ).run(settingsJson, updatedAt);
+
+  const mysqlOps: MysqlQueryOp[] = [
+    {
+      sql: `REPLACE INTO \`integration_settings\` (\`key\`, \`value_json\`, \`updated_at\`) VALUES ('woo_sync', ?, ?)`,
+      params: [settingsJson, updatedAt],
+    },
+    { sql: 'DELETE FROM `woo_product_links`' },
+  ];
 
   db.prepare('DELETE FROM woo_product_links').run();
   const insertProdLink = db.prepare(
@@ -913,9 +1088,14 @@ function saveWooSyncSettingsAndLinksInternal(db: DatabaseSync, state: WooSyncSta
   for (const [localId, wooId] of Object.entries(productLinks || {})) {
     if (localId && typeof wooId === 'number') {
       insertProdLink.run(localId, wooId);
+      mysqlOps.push({
+        sql: 'REPLACE INTO `woo_product_links` (`local_product_id`, `woo_product_id`) VALUES (?, ?)',
+        params: [localId, wooId],
+      });
     }
   }
 
+  mysqlOps.push({ sql: 'DELETE FROM `woo_order_links`' });
   db.prepare('DELETE FROM woo_order_links').run();
   const insertOrdLink = db.prepare(
     'INSERT OR REPLACE INTO woo_order_links (order_number, woo_order_id) VALUES (?, ?)'
@@ -923,15 +1103,27 @@ function saveWooSyncSettingsAndLinksInternal(db: DatabaseSync, state: WooSyncSta
   for (const [ordNum, wooOrdId] of Object.entries(orderLinks || {})) {
     if (ordNum && typeof wooOrdId === 'number') {
       insertOrdLink.run(ordNum, wooOrdId);
+      mysqlOps.push({
+        sql: 'REPLACE INTO `woo_order_links` (`order_number`, `woo_order_id`) VALUES (?, ?)',
+        params: [ordNum, wooOrdId],
+      });
     }
   }
+
+  enqueueMysqlOps(mysqlOps);
 }
 
 function savePaynowConfigInternal(db: DatabaseSync, cfg: PaynowSavedConfig): void {
+  const valueJson = JSON.stringify(cfg);
+  const updatedAt = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO integration_settings (key, value_json, updated_at)
      VALUES ('paynow_config', ?, ?)`
-  ).run(JSON.stringify(cfg), new Date().toISOString());
+  ).run(valueJson, updatedAt);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`integration_settings\` (\`key\`, \`value_json\`, \`updated_at\`) VALUES ('paynow_config', ?, ?)`,
+    [valueJson, updatedAt]
+  );
 }
 
 // ================= ROW MAPPERS =================
@@ -1150,6 +1342,9 @@ export function dbSaveUser(user: StoredUserRecord): void {
 
 export function dbDeleteStaffUser(id: string): boolean {
   const res = getDb().prepare("DELETE FROM users WHERE id = ? AND role = 'staff'").run(id);
+  if (res.changes > 0) {
+    enqueueMysqlStatement("DELETE FROM `users` WHERE `id` = ? AND `role` = 'staff'", [id]);
+  }
   return res.changes > 0;
 }
 
@@ -1183,6 +1378,7 @@ export function dbDeleteCustomRightsProfile(id: string): RightsProfileDefinition
     | undefined;
   if (!row) return null;
   getDb().prepare('DELETE FROM rights_profiles WHERE id = ?').run(id);
+  enqueueMysqlStatement('DELETE FROM `rights_profiles` WHERE `id` = ?', [id]);
   return {
     id: String(row.id),
     name: String(row.name),
@@ -1214,6 +1410,19 @@ export function dbGetCustomerProfile(userId: string): CustomerProfileData | null
 
 export function dbSaveCustomerProfile(userId: string, profile: CustomerProfileData): CustomerProfileData {
   const updatedAt = new Date().toISOString();
+  const params = [
+    userId,
+    profile.email.slice(0, 160),
+    profile.firstName.slice(0, 80),
+    profile.lastName.slice(0, 80),
+    profile.phone.slice(0, 32),
+    profile.clubOrTeam ? profile.clubOrTeam.slice(0, 120) : null,
+    profile.address.slice(0, 200),
+    profile.apartment ? profile.apartment.slice(0, 100) : null,
+    profile.city.slice(0, 80),
+    (profile.country || 'Zimbabwe').slice(0, 80),
+    updatedAt,
+  ];
   getDb()
     .prepare(
       `INSERT OR REPLACE INTO customer_profiles (
@@ -1221,19 +1430,14 @@ export function dbSaveCustomerProfile(userId: string, profile: CustomerProfileDa
         address, apartment, city, country, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(
-      userId,
-      profile.email.slice(0, 160),
-      profile.firstName.slice(0, 80),
-      profile.lastName.slice(0, 80),
-      profile.phone.slice(0, 32),
-      profile.clubOrTeam ? profile.clubOrTeam.slice(0, 120) : null,
-      profile.address.slice(0, 200),
-      profile.apartment ? profile.apartment.slice(0, 100) : null,
-      profile.city.slice(0, 80),
-      (profile.country || 'Zimbabwe').slice(0, 80),
-      updatedAt
-    );
+    .run(...params);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`customer_profiles\` (
+      \`user_id\`, \`email\`, \`first_name\`, \`last_name\`, \`phone\`, \`club_or_team\`,
+      \`address\`, \`apartment\`, \`city\`, \`country\`, \`updated_at\`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params
+  );
   return { ...profile, country: profile.country || 'Zimbabwe', updatedAt };
 }
 
@@ -1273,6 +1477,7 @@ export function dbSaveCreatedProduct(product: Product, prepend = true): void {
 
 export function dbDeleteCreatedProduct(productId: string): void {
   getDb().prepare('DELETE FROM products WHERE id = ?').run(productId);
+  enqueueMysqlStatement('DELETE FROM `products` WHERE `id` = ?', [productId]);
 }
 
 export function dbGetProductPatches(): Record<string, ProductVariantPatch> {
@@ -1299,6 +1504,7 @@ export function dbSaveProductPatch(productId: string, patch: ProductVariantPatch
 
 export function dbDeleteProductPatch(productId: string): void {
   getDb().prepare('DELETE FROM product_patches WHERE product_id = ?').run(productId);
+  enqueueMysqlStatement('DELETE FROM `product_patches` WHERE `product_id` = ?', [productId]);
 }
 
 export function dbListDeletedProductIds(): string[] {
@@ -1314,6 +1520,7 @@ export function dbMarkProductDeleted(productId: string): void {
 
 export function dbUnmarkProductDeleted(productId: string): void {
   getDb().prepare('DELETE FROM deleted_products WHERE product_id = ?').run(productId);
+  enqueueMysqlStatement('DELETE FROM `deleted_products` WHERE `product_id` = ?', [productId]);
 }
 
 // Stock Alarms
@@ -1330,10 +1537,12 @@ export function dbInsertStockAlarm(alarm: StockAlarm): void {
 
 export function dbAcknowledgeStockAlarm(alarmId: string): void {
   getDb().prepare('UPDATE stock_alarms SET acknowledged = 1 WHERE id = ?').run(alarmId);
+  enqueueMysqlStatement('UPDATE `stock_alarms` SET `acknowledged` = 1 WHERE `id` = ?', [alarmId]);
 }
 
 export function dbDeleteStockAlarm(alarmId: string): void {
   getDb().prepare('DELETE FROM stock_alarms WHERE id = ?').run(alarmId);
+  enqueueMysqlStatement('DELETE FROM `stock_alarms` WHERE `id` = ?', [alarmId]);
 }
 
 // Orders, Shipping & Tracking
@@ -1510,10 +1719,17 @@ export function dbLinkWooProduct(localProductId: string, wooProductId: number): 
   getDb()
     .prepare('INSERT OR REPLACE INTO woo_product_links (local_product_id, woo_product_id) VALUES (?, ?)')
     .run(localProductId, wooProductId);
+  enqueueMysqlStatement(
+    'REPLACE INTO `woo_product_links` (`local_product_id`, `woo_product_id`) VALUES (?, ?)',
+    [localProductId, wooProductId]
+  );
 }
 
 export function dbUnlinkWooProduct(localProductId: string): void {
   getDb().prepare('DELETE FROM woo_product_links WHERE local_product_id = ?').run(localProductId);
+  enqueueMysqlStatement('DELETE FROM `woo_product_links` WHERE `local_product_id` = ?', [
+    localProductId,
+  ]);
 }
 
 export function dbGetWooLinkedOrderNumber(wooOrderId: number): string | undefined {
@@ -1527,6 +1743,153 @@ export function dbLinkWooOrder(orderNumber: string, wooOrderId: number): void {
   getDb()
     .prepare('INSERT OR REPLACE INTO woo_order_links (order_number, woo_order_id) VALUES (?, ?)')
     .run(orderNumber, wooOrderId);
+  enqueueMysqlStatement(
+    'REPLACE INTO `woo_order_links` (`order_number`, `woo_order_id`) VALUES (?, ?)',
+    [orderNumber, wooOrderId]
+  );
+}
+
+// Snapshot & cPanel MySQL Bootstrap / Sync Helpers
+function exportAllRowsSnapshot(): Record<MysqlSyncTableName, Array<Record<string, unknown>>> {
+  const db = getDb();
+  const snapshot = {} as Record<MysqlSyncTableName, Array<Record<string, unknown>>>;
+  for (const table of MYSQL_SYNC_TABLES) {
+    snapshot[table] = db.prepare(`SELECT * FROM "${table}"`).all() as Array<
+      Record<string, unknown>
+    >;
+  }
+  return snapshot;
+}
+
+function applyRowsSnapshotToLocalSqlite(
+  snapshot: Record<MysqlSyncTableName, Array<Record<string, unknown>>>
+): void {
+  const db = getDb();
+  withMysqlHydrationSuspended(() => {
+    db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+    try {
+      for (const table of MYSQL_SYNC_TABLES) {
+        const rows = snapshot[table] || [];
+        db.exec(`DELETE FROM "${table}"`);
+        if (rows.length === 0) continue;
+
+        const cols = Object.keys(rows[0]).filter((c) => {
+          if (!/^[a-zA-Z0-9_]+$/.test(c)) return false;
+          if (table === 'sync_logs' && c === 'seq') return false;
+          return true;
+        });
+        if (cols.length === 0) continue;
+
+        const colList = cols.map((c) => `"${c}"`).join(', ');
+        const placeholders = cols.map(() => '?').join(', ');
+        const stmt = db.prepare(
+          `INSERT OR REPLACE INTO "${table}" (${colList}) VALUES (${placeholders})`
+        );
+        for (const row of rows) {
+          stmt.run(
+            ...cols.map((c) => {
+              const v = row[c];
+              if (v === undefined || v === null) return null;
+              if (typeof v === 'boolean') return v ? 1 : 0;
+              if (typeof v === 'bigint') return Number(v);
+              if (v instanceof Date) return v.toISOString();
+              if (typeof v === 'object' && !(v instanceof Uint8Array)) {
+                return JSON.stringify(v);
+              }
+              return v as string | number | Uint8Array;
+            })
+          );
+        }
+      }
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  });
+}
+
+function hasDomainData(
+  snapshot: Record<MysqlSyncTableName, Array<Record<string, unknown>>>
+): boolean {
+  return (
+    snapshot.products.length > 0 ||
+    snapshot.orders.length > 0 ||
+    snapshot.users.length > 0 ||
+    snapshot.superuser_accounts.length > 0 ||
+    snapshot.integration_settings.length > 0
+  );
+}
+
+export async function dbPullFromMysql(): Promise<{
+  pulledRows: number;
+  mysql: MysqlStatusSummary;
+}> {
+  const snapshot = await readAllTablesFromMysql();
+  if (!snapshot) {
+    throw new Error('MySQL is not configured or unreachable.');
+  }
+  applyRowsSnapshotToLocalSqlite(snapshot);
+  const pulledRows = MYSQL_SYNC_TABLES.reduce(
+    (sum, table) => sum + (snapshot[table]?.length ?? 0),
+    0
+  );
+  return { pulledRows, mysql: getMysqlStatus() };
+}
+
+export async function dbPushToMysql(): Promise<{
+  pushedRows: number;
+  mysql: MysqlStatusSummary;
+}> {
+  const snapshot = exportAllRowsSnapshot();
+  await replaceAllTablesInMysql(snapshot);
+  const pushedRows = MYSQL_SYNC_TABLES.reduce(
+    (sum, table) => sum + (snapshot[table]?.length ?? 0),
+    0
+  );
+  return { pushedRows, mysql: getMysqlStatus() };
+}
+
+export async function dbFlushMysql(): Promise<MysqlStatusSummary> {
+  await flushMysqlQueue();
+  return getMysqlStatus();
+}
+
+export async function initDatabaseBackend(): Promise<void> {
+  // Always ensure local SQLite cache is initialized first
+  getDb();
+  const activePool = await connectMysqlPool();
+  if (!activePool) return;
+
+  try {
+    const remoteSnapshot = await readAllTablesFromMysql();
+    if (!remoteSnapshot) return;
+
+    if (hasDomainData(remoteSnapshot)) {
+      applyRowsSnapshotToLocalSqlite(remoteSnapshot);
+      console.log(
+        `[database] Hydrated local cache from cPanel MySQL (${remoteSnapshot.products.length} products, ${remoteSnapshot.orders.length} orders)`
+      );
+      return;
+    }
+
+    const localSnapshot = exportAllRowsSnapshot();
+    if (hasDomainData(localSnapshot)) {
+      await replaceAllTablesInMysql(localSnapshot);
+      console.log(
+        `[database] Seeded empty cPanel MySQL database (${localSnapshot.products.length} products, ${localSnapshot.orders.length} orders)`
+      );
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[database] Initial MySQL sync warning: ${msg}`);
+  }
 }
 
 // Database Stats (safe, zero PII/secrets)
@@ -1540,11 +1903,20 @@ export function dbGetStats(): DatabaseStats {
     .prepare("SELECT value, updated_at FROM schema_meta WHERE key = 'migrated_from_json'")
     .get() as { value?: string; updated_at?: string } | undefined;
 
+  const mysql = getMysqlStatus();
+  const engine =
+    mysql.configured && mysql.status === 'connected'
+      ? 'MySQL (cPanel) + SQLite cache'
+      : mysql.configured
+      ? `MySQL (${mysql.status}) + SQLite cache`
+      : 'SQLite (WAL)';
+
   return {
-    engine: 'SQLite (WAL)',
+    engine,
     status: 'connected',
     migratedFromJson: migRow?.value === '1',
-    lastUpdatedAt: migRow?.updated_at || new Date().toISOString(),
+    lastUpdatedAt: mysql.lastSyncedAt || migRow?.updated_at || new Date().toISOString(),
+    mysql,
     tableCounts: {
       users: countTable('users') + countTable('superuser_accounts'),
       customerProfiles: countTable('customer_profiles'),
@@ -1604,271 +1976,8 @@ export function dbExportMySqlDump(): string {
     '',
   ];
 
-  const ddlStatements = [
-    `CREATE TABLE IF NOT EXISTS \`commerce_config\` (
-  \`id\` INT NOT NULL,
-  \`store_name\` VARCHAR(191) NOT NULL,
-  \`currency\` VARCHAR(16) NOT NULL,
-  \`tax_rate_percent\` DOUBLE NOT NULL,
-  \`express_shipping_fee\` DOUBLE NOT NULL,
-  \`standard_shipping_fee\` DOUBLE NOT NULL,
-  \`free_shipping_threshold\` DOUBLE NOT NULL,
-  \`auto_deduct_stock\` TINYINT(1) NOT NULL,
-  \`sync_status\` VARCHAR(32) NOT NULL,
-  \`last_audit_at\` VARCHAR(64) NULL,
-  \`items_count\` INT NOT NULL,
-  PRIMARY KEY (\`id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`customer_profiles\` (
-  \`user_id\` VARCHAR(128) NOT NULL,
-  \`email\` VARCHAR(191) NOT NULL,
-  \`first_name\` VARCHAR(120) NOT NULL,
-  \`last_name\` VARCHAR(120) NOT NULL,
-  \`phone\` VARCHAR(64) NOT NULL,
-  \`club_or_team\` VARCHAR(191) NULL,
-  \`address\` VARCHAR(255) NOT NULL,
-  \`apartment\` VARCHAR(120) NULL,
-  \`city\` VARCHAR(120) NOT NULL,
-  \`country\` VARCHAR(120) NOT NULL DEFAULT 'Zimbabwe',
-  \`updated_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`user_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`deleted_products\` (
-  \`product_id\` VARCHAR(128) NOT NULL,
-  \`deleted_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`product_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`integration_settings\` (
-  \`key\` VARCHAR(128) NOT NULL,
-  \`value_json\` LONGTEXT NOT NULL,
-  \`updated_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`key\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`orders\` (
-  \`order_number\` VARCHAR(64) NOT NULL,
-  \`user_id\` VARCHAR(128) NOT NULL,
-  \`order_ref\` VARCHAR(128) NOT NULL,
-  \`order_date\` VARCHAR(64) NOT NULL,
-  \`items_json\` LONGTEXT NOT NULL,
-  \`shipping_method\` VARCHAR(32) NOT NULL,
-  \`payment_method\` VARCHAR(32) NOT NULL,
-  \`discount_code\` VARCHAR(64) NULL,
-  \`discount_percentage\` DOUBLE NULL,
-  \`subtotal\` DOUBLE NOT NULL,
-  \`discount_amount\` DOUBLE NOT NULL,
-  \`shipping_amount\` DOUBLE NOT NULL,
-  \`tax_amount\` DOUBLE NOT NULL,
-  \`total\` DOUBLE NOT NULL,
-  \`estimated_delivery\` VARCHAR(64) NOT NULL,
-  \`status\` VARCHAR(64) NOT NULL,
-  \`dispatch_courier\` VARCHAR(120) NULL,
-  \`tracking_number\` VARCHAR(120) NULL,
-  \`dispatch_notes\` TEXT NULL,
-  \`dispatched_at\` VARCHAR(64) NULL,
-  \`stock_deducted\` TINYINT(1) NULL,
-  \`created_at_millis\` BIGINT NOT NULL,
-  PRIMARY KEY (\`order_number\`),
-  KEY \`idx_orders_created_at\` (\`created_at_millis\`),
-  KEY \`idx_orders_user_id\` (\`user_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`order_shipping\` (
-  \`order_number\` VARCHAR(64) NOT NULL,
-  \`email\` VARCHAR(191) NOT NULL,
-  \`first_name\` VARCHAR(120) NOT NULL,
-  \`last_name\` VARCHAR(120) NOT NULL,
-  \`athlete_id\` VARCHAR(64) NULL,
-  \`club_or_team\` VARCHAR(191) NULL,
-  \`address\` VARCHAR(255) NOT NULL,
-  \`apartment\` VARCHAR(120) NULL,
-  \`city\` VARCHAR(120) NOT NULL,
-  \`postal_code\` VARCHAR(32) NOT NULL,
-  \`country\` VARCHAR(120) NOT NULL,
-  \`phone\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`order_number\`),
-  CONSTRAINT \`fk_order_shipping_order\` FOREIGN KEY (\`order_number\`) REFERENCES \`orders\` (\`order_number\`) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`order_tracking\` (
-  \`order_number\` VARCHAR(64) NOT NULL,
-  \`order_ref\` VARCHAR(128) NOT NULL,
-  \`current_status\` VARCHAR(64) NOT NULL,
-  \`courier\` VARCHAR(120) NOT NULL,
-  \`tracking_number\` VARCHAR(120) NOT NULL,
-  \`order_date\` VARCHAR(64) NOT NULL,
-  \`estimated_delivery\` VARCHAR(64) NOT NULL,
-  \`athlete_name\` VARCHAR(191) NOT NULL,
-  \`athlete_id\` VARCHAR(64) NULL,
-  \`destination\` VARCHAR(191) NOT NULL,
-  \`items_json\` LONGTEXT NOT NULL,
-  \`checkpoints_json\` LONGTEXT NOT NULL,
-  PRIMARY KEY (\`order_number\`),
-  CONSTRAINT \`fk_order_tracking_order\` FOREIGN KEY (\`order_number\`) REFERENCES \`orders\` (\`order_number\`) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`paynow_transactions\` (
-  \`reference\` VARCHAR(128) NOT NULL,
-  \`user_id\` VARCHAR(128) NOT NULL,
-  \`email\` VARCHAR(191) NOT NULL,
-  \`mode\` VARCHAR(32) NOT NULL,
-  \`phone\` VARCHAR(64) NULL,
-  \`amount\` DOUBLE NOT NULL,
-  \`currency\` VARCHAR(16) NOT NULL,
-  \`poll_url\` TEXT NOT NULL,
-  \`redirect_url\` TEXT NULL,
-  \`instructions\` TEXT NULL,
-  \`status\` VARCHAR(64) NOT NULL,
-  \`paid\` TINYINT(1) NOT NULL DEFAULT 0,
-  \`paynow_reference\` VARCHAR(128) NULL,
-  \`consumed\` TINYINT(1) NOT NULL DEFAULT 0,
-  \`order_number\` VARCHAR(64) NULL,
-  \`created_at_millis\` BIGINT NOT NULL,
-  \`updated_at_millis\` BIGINT NOT NULL,
-  PRIMARY KEY (\`reference\`),
-  KEY \`idx_paynow_user\` (\`user_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`product_patches\` (
-  \`product_id\` VARCHAR(128) NOT NULL,
-  \`patch_json\` LONGTEXT NOT NULL,
-  \`updated_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`product_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`products\` (
-  \`id\` VARCHAR(128) NOT NULL,
-  \`sku_code\` VARCHAR(128) NOT NULL,
-  \`title\` VARCHAR(191) NOT NULL,
-  \`handle\` VARCHAR(191) NOT NULL,
-  \`tagline\` VARCHAR(255) NOT NULL,
-  \`description\` LONGTEXT NOT NULL,
-  \`price\` DOUBLE NOT NULL,
-  \`compare_at_price\` DOUBLE NULL,
-  \`currency\` VARCHAR(16) NOT NULL DEFAULT 'USD',
-  \`category\` VARCHAR(120) NOT NULL,
-  \`sizing_type\` VARCHAR(64) NULL,
-  \`discipline\` VARCHAR(64) NOT NULL DEFAULT 'All',
-  \`image\` TEXT NOT NULL,
-  \`detail_image\` TEXT NULL,
-  \`sizes_json\` LONGTEXT NOT NULL,
-  \`colors_json\` LONGTEXT NOT NULL,
-  \`in_stock\` TINYINT(1) NOT NULL DEFAULT 1,
-  \`inventory_quantity\` INT NOT NULL DEFAULT 0,
-  \`stock_by_size_json\` LONGTEXT NOT NULL,
-  \`stock_floor\` INT NOT NULL DEFAULT 10,
-  \`stock_ceiling\` INT NOT NULL DEFAULT 80,
-  \`weight_gsm\` DOUBLE NOT NULL DEFAULT 145,
-  \`fabric_specs_json\` LONGTEXT NOT NULL,
-  \`athlete_fit_notes\` TEXT NOT NULL,
-  \`featured\` TINYINT(1) NOT NULL DEFAULT 0,
-  \`sort_order\` INT NOT NULL DEFAULT 0,
-  \`updated_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`id\`),
-  KEY \`idx_products_category\` (\`category\`),
-  KEY \`idx_products_sort\` (\`sort_order\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`rights_profiles\` (
-  \`id\` VARCHAR(128) NOT NULL,
-  \`name\` VARCHAR(191) NOT NULL,
-  \`description\` TEXT NOT NULL,
-  \`permissions_json\` LONGTEXT NOT NULL,
-  \`created_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`id\`),
-  UNIQUE KEY \`uq_rights_profiles_name\` (\`name\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`schema_meta\` (
-  \`key\` VARCHAR(128) NOT NULL,
-  \`value\` VARCHAR(255) NOT NULL,
-  \`updated_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`key\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`stock_alarms\` (
-  \`id\` VARCHAR(128) NOT NULL,
-  \`product_id\` VARCHAR(128) NOT NULL,
-  \`product_title\` VARCHAR(191) NOT NULL,
-  \`alarm_type\` VARCHAR(64) NOT NULL,
-  \`trigger_scope\` VARCHAR(32) NOT NULL,
-  \`size\` VARCHAR(32) NULL,
-  \`current_quantity\` INT NOT NULL,
-  \`threshold\` INT NOT NULL,
-  \`acknowledged\` TINYINT(1) NOT NULL DEFAULT 0,
-  \`recipient_email\` VARCHAR(191) NOT NULL,
-  \`message\` TEXT NOT NULL,
-  \`created_at_millis\` BIGINT NOT NULL,
-  PRIMARY KEY (\`id\`),
-  KEY \`idx_stock_alarms_created\` (\`created_at_millis\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`superuser_accounts\` (
-  \`id\` VARCHAR(128) NOT NULL,
-  \`username\` VARCHAR(120) NOT NULL,
-  \`email\` VARCHAR(191) NOT NULL,
-  \`full_name\` VARCHAR(191) NOT NULL,
-  \`role\` VARCHAR(32) NOT NULL,
-  \`password_hash\` VARCHAR(255) NOT NULL,
-  \`salt\` VARCHAR(255) NOT NULL,
-  \`active\` TINYINT(1) NOT NULL DEFAULT 1,
-  \`created_at\` VARCHAR(64) NOT NULL,
-  PRIMARY KEY (\`id\`),
-  UNIQUE KEY \`uq_superuser_username\` (\`username\`),
-  UNIQUE KEY \`uq_superuser_email\` (\`email\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`sync_logs\` (
-  \`seq\` BIGINT NOT NULL AUTO_INCREMENT,
-  \`id\` VARCHAR(128) NOT NULL,
-  \`timestamp\` VARCHAR(64) NOT NULL,
-  \`event\` VARCHAR(120) NOT NULL,
-  \`details\` TEXT NOT NULL,
-  \`status\` VARCHAR(32) NOT NULL,
-  \`created_at_millis\` BIGINT NOT NULL,
-  PRIMARY KEY (\`seq\`),
-  UNIQUE KEY \`uq_sync_logs_id\` (\`id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`users\` (
-  \`id\` VARCHAR(128) NOT NULL,
-  \`username\` VARCHAR(120) NOT NULL,
-  \`email\` VARCHAR(191) NOT NULL,
-  \`full_name\` VARCHAR(191) NOT NULL,
-  \`role\` VARCHAR(32) NOT NULL,
-  \`password_hash\` VARCHAR(255) NOT NULL,
-  \`salt\` VARCHAR(255) NOT NULL,
-  \`active\` TINYINT(1) NOT NULL DEFAULT 1,
-  \`created_at\` VARCHAR(64) NOT NULL,
-  \`created_by\` VARCHAR(128) NULL,
-  \`permissions_json\` LONGTEXT NOT NULL,
-  \`rights_profile_name\` VARCHAR(191) NULL,
-  PRIMARY KEY (\`id\`),
-  UNIQUE KEY \`uq_users_username\` (\`username\`),
-  UNIQUE KEY \`uq_users_email\` (\`email\`),
-  KEY \`idx_users_role\` (\`role\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`woo_order_links\` (
-  \`order_number\` VARCHAR(64) NOT NULL,
-  \`woo_order_id\` BIGINT NOT NULL,
-  PRIMARY KEY (\`order_number\`),
-  UNIQUE KEY \`uq_woo_order_id\` (\`woo_order_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-
-    `CREATE TABLE IF NOT EXISTS \`woo_product_links\` (
-  \`local_product_id\` VARCHAR(128) NOT NULL,
-  \`woo_product_id\` BIGINT NOT NULL,
-  PRIMARY KEY (\`local_product_id\`),
-  UNIQUE KEY \`uq_woo_product_id\` (\`woo_product_id\`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;`,
-  ];
-
-  for (const ddl of ddlStatements) {
-    lines.push(ddl);
+  for (const ddl of MYSQL_SCHEMA_DDL) {
+    lines.push(`${ddl};`);
     lines.push('');
   }
 
