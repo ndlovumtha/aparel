@@ -39,6 +39,8 @@ export interface PublicStoreOverlay {
       stockCeiling?: number;
       price?: number;
       compareAtPrice?: number;
+      image?: string;
+      detailImage?: string;
     }
   >;
   deletedProductIds: string[];
@@ -145,6 +147,35 @@ export function fetchStaffList(token: string): Promise<{ staff: StaffMemberSumma
   return apiJson('/api/staff', {}, token);
 }
 
+export interface RegisteredUserSummary {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  role: 'superuser' | 'staff' | 'customer';
+  active: boolean;
+  createdAt: string;
+  rightsProfileName?: string;
+  orderCount: number;
+}
+
+export function fetchAllRegisteredUsersApi(
+  token: string
+): Promise<{ users: RegisteredUserSummary[] }> {
+  return apiJson('/api/admin/users', {}, token);
+}
+
+export function uploadProductImageApi(
+  token: string,
+  dataUrl: string
+): Promise<{ url: string; bytes: number; format: string }> {
+  return apiJson(
+    '/api/store/products/upload-image',
+    { method: 'POST', body: JSON.stringify({ dataUrl }) },
+    token
+  );
+}
+
 export function createStaffAccountApi(
   token: string,
   params: {
@@ -240,6 +271,8 @@ export function updateProductVariantsOnServerApi(
     stockCeiling?: number;
     price?: number;
     compareAtPrice?: number;
+    image?: string;
+    detailImage?: string;
   }
 ): Promise<{ ok: boolean; overlay: PublicStoreOverlay }> {
   return apiJson(
@@ -500,6 +533,7 @@ export interface ServerDatabaseStats {
   mysql?: {
     configured: boolean;
     status: 'not_configured' | 'connecting' | 'connected' | 'error';
+    source?: 'env' | 'saved' | 'none';
     host: string | null;
     database: string | null;
     pendingWrites: number;
@@ -581,6 +615,52 @@ export function syncMysqlDatabaseApi(
   return apiJson(
     '/api/store/database/mysql/sync',
     { method: 'POST', body: JSON.stringify({ action }) },
+    token
+  );
+}
+
+export function saveMysqlConnectionStringApi(
+  token: string,
+  payload:
+    | string
+    | {
+        connectionString?: string;
+        host?: string;
+        port?: number;
+        database?: string;
+        username?: string;
+        password?: string;
+      }
+): Promise<{
+  action: 'save';
+  ok: boolean;
+  message: string;
+  mysql: NonNullable<ServerDatabaseStats['mysql']>;
+  stats: ServerDatabaseStats;
+}> {
+  const body =
+    typeof payload === 'string'
+      ? { action: 'save', connectionString: payload }
+      : { action: 'save', ...payload };
+  return apiJson(
+    '/api/store/database/mysql/connection',
+    { method: 'POST', body: JSON.stringify(body) },
+    token
+  );
+}
+
+export function clearMysqlConnectionStringApi(
+  token: string
+): Promise<{
+  action: 'clear';
+  ok: boolean;
+  message: string;
+  mysql: NonNullable<ServerDatabaseStats['mysql']>;
+  stats: ServerDatabaseStats;
+}> {
+  return apiJson(
+    '/api/store/database/mysql/connection',
+    { method: 'POST', body: JSON.stringify({ action: 'clear' }) },
     token
   );
 }

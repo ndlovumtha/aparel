@@ -1,13 +1,17 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import mysql from 'mysql2/promise';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 
 type SqlParam = string | number | bigint | boolean | Date | Buffer | Uint8Array | null | undefined;
 
 export type MysqlConnectionState = 'not_configured' | 'connecting' | 'connected' | 'error';
+export type MysqlConfigSource = 'env' | 'saved' | 'none';
 
 export interface MysqlStatusSummary {
   configured: boolean;
   status: MysqlConnectionState;
+  source: MysqlConfigSource;
   host: string | null;
   database: string | null;
   pendingWrites: number;
@@ -45,7 +49,10 @@ interface ParsedMysqlConfig {
   user: string;
   password: string;
   ssl?: { rejectUnauthorized: boolean };
+  source: MysqlConfigSource;
 }
+
+const RUNTIME_MYSQL_CONFIG_FILE = path.resolve(process.cwd(), '.data', 'mysql-connection.json');
 
 // Strict FK-safe ordering for table hydration & seed pushes
 export const MYSQL_SYNC_TABLES = [
@@ -399,7 +406,100 @@ function parseSslOption(rawFlag: string | undefined): { rejectUnauthorized: bool
   return undefined;
 }
 
+export function parseMysqlConnectionString(rawUrl: string): ParsedMysqlConfig {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    throw new Error('Please paste a MySQL connection string.');
+  }
+  if (!/^mysql2?:\/\//i.test(trimmed)) {
+    throw new Error(
+      'Connection string must start with mysql:// (e.g. mysql://user:password@host:3306/database).'
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      'Invalid MySQL URL format. If your password contains special characters (@, #, :, /), URL-encode them.'
+    );
+  }
+  const dbName = decodeURIComponent(parsed.pathname.replace(/^\/+/, '')).trim();
+  const user = decodeURIComponent(parsed.username || '').trim();
+  const password = decodeURIComponent(parsed.password || '');
+  const port = parsed.port ? Number(parsed.port) : 3306;
+  const sslParam = parsed.searchParams.get('ssl') || parsed.searchParams.get('sslmode');
+  if (!parsed.hostname) {
+    throw new Error('MySQL connection string is missing a hostname.');
+  }
+  if (!user) {
+    throw new Error('MySQL connection string is missing a database username.');
+  }
+  if (!dbName) {
+    throw new Error('MySQL connection string is missing a database name at the end (e.g. /cpuser_offside).');
+  }
+  if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+    throw new Error('MySQL port must be between 1 and 65535.');
+  }
+  return {
+    host: parsed.hostname,
+    port,
+    database: dbName,
+    user,
+    password,
+    ssl: parseSslOption(sslParam || process.env.MYSQL_SSL),
+    source: 'saved',
+  };
+}
+
+function readSavedRuntimeMysqlConfig(): ParsedMysqlConfig | null {
+  try {
+    if (!fs.existsSync(RUNTIME_MYSQL_CONFIG_FILE)) return null;
+    const raw = fs.readFileSync(RUNTIME_MYSQL_CONFIG_FILE, 'utf8');
+    const json = JSON.parse(raw) as { connectionString?: unknown };
+    if (typeof json.connectionString !== 'string' || !json.connectionString.trim()) return null;
+    const cfg = parseMysqlConnectionString(json.connectionString);
+    return { ...cfg, source: 'saved' };
+  } catch {
+    return null;
+  }
+}
+
+export function saveRuntimeMysqlConnectionString(rawUrl: string): ParsedMysqlConfig {
+  const cfg = parseMysqlConnectionString(rawUrl);
+  const dir = path.dirname(RUNTIME_MYSQL_CONFIG_FILE);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  fs.writeFileSync(
+    RUNTIME_MYSQL_CONFIG_FILE,
+    JSON.stringify({ connectionString: rawUrl.trim(), updatedAt: new Date().toISOString() }),
+    { encoding: 'utf8', mode: 0o600 }
+  );
+  try {
+    fs.chmodSync(RUNTIME_MYSQL_CONFIG_FILE, 0o600);
+  } catch {
+    // Ignore on filesystems that don't support chmod
+  }
+  return cfg;
+}
+
+export function clearRuntimeMysqlConnectionString(): void {
+  try {
+    if (fs.existsSync(RUNTIME_MYSQL_CONFIG_FILE)) {
+      fs.unlinkSync(RUNTIME_MYSQL_CONFIG_FILE);
+    }
+  } catch {
+    // Ignore unlink failure
+  }
+}
+
 export function resolveMysqlConfig(): ParsedMysqlConfig | null {
+  const savedCfg = readSavedRuntimeMysqlConfig();
+  if (savedCfg) {
+    return savedCfg;
+  }
+
   const urlCandidate = (
     process.env.MYSQL_URL ||
     process.env.DATABASE_URL ||
@@ -408,22 +508,8 @@ export function resolveMysqlConfig(): ParsedMysqlConfig | null {
 
   if (urlCandidate && /^mysql2?:\/\//i.test(urlCandidate)) {
     try {
-      const parsed = new URL(urlCandidate);
-      const dbName = parsed.pathname.replace(/^\/+/, '').trim();
-      const user = decodeURIComponent(parsed.username || '').trim();
-      const password = decodeURIComponent(parsed.password || '');
-      const port = parsed.port ? Number(parsed.port) : 3306;
-      const sslParam = parsed.searchParams.get('ssl') || parsed.searchParams.get('sslmode');
-      if (parsed.hostname && dbName && user && Number.isFinite(port) && port > 0 && port <= 65535) {
-        return {
-          host: parsed.hostname,
-          port,
-          database: dbName,
-          user,
-          password,
-          ssl: parseSslOption(sslParam || process.env.MYSQL_SSL),
-        };
-      }
+      const cfg = parseMysqlConnectionString(urlCandidate);
+      return { ...cfg, source: 'env' };
     } catch {
       lastError = 'Invalid MYSQL_URL / DATABASE_URL format.';
       return null;
@@ -448,6 +534,7 @@ export function resolveMysqlConfig(): ParsedMysqlConfig | null {
     user,
     password,
     ssl: parseSslOption(process.env.MYSQL_SSL),
+    source: 'env',
   };
 }
 
@@ -473,6 +560,7 @@ export function getMysqlStatus(): MysqlStatusSummary {
   return {
     configured: Boolean(cfg),
     status: cfg ? statusState : 'not_configured',
+    source: cfg ? cfg.source : 'none',
     host: cfg ? `${cfg.host}:${cfg.port}` : null,
     database: cfg ? cfg.database : null,
     pendingWrites,
@@ -481,7 +569,7 @@ export function getMysqlStatus(): MysqlStatusSummary {
   };
 }
 
-export async function connectMysqlPool(): Promise<Pool | null> {
+export async function connectMysqlPool(forceReconnect = false): Promise<Pool | null> {
   const cfg = resolveMysqlConfig();
   if (!cfg) {
     parsedConfig = null;
@@ -489,8 +577,12 @@ export async function connectMysqlPool(): Promise<Pool | null> {
     return null;
   }
 
-  if (pool) {
+  if (pool && !forceReconnect) {
     return pool;
+  }
+
+  if (pool && forceReconnect) {
+    await closeMysqlPool();
   }
 
   parsedConfig = cfg;
@@ -509,7 +601,7 @@ export async function connectMysqlPool(): Promise<Pool | null> {
       waitForConnections: true,
       connectionLimit: 5,
       queueLimit: 50,
-      connectTimeout: 10000,
+      connectTimeout: 5000,
       enableKeepAlive: true,
       keepAliveInitialDelay: 10000,
       multipleStatements: false,

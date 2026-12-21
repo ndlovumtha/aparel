@@ -46,6 +46,100 @@ const CLUB_PILLARS = [
   { icon: BadgeDollarSign, label: 'Sustainable Revenue' },
 ];
 
+const MAKOKOBA_SLIDES: ContentSlide[] = [
+  {
+    id: 'makokoba-duo-campaign',
+    label: 'Makokoba University Drop',
+    kicker: 'Makokoba University · Heritage Capsule',
+    headlineTop: 'FOUNDED ON BULAWAYO’S',
+    headlineNavy: 'RICHE$T HERITAGE',
+    headlineRedPrefix: 'MAKOKOBA',
+    headlineRedMain: 'UNIVERSITY',
+    description:
+      'Signature black tees, cream hoodies, and crested bucket hats celebrating Makokoba University pride and Offside Apparell streetwear craft.',
+    primaryCta: 'Shop Makokoba Drop',
+    secondaryCta: 'About Our Brands',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.51__1__47f1d07e.jpeg',
+    imageAlt:
+      'Two models wearing Makokoba University black tee with bucket hat and cream hoodie with khaki bucket hat',
+  },
+  {
+    id: 'makokoba-black-tee',
+    label: 'MU Black Tee & Hat',
+    kicker: 'Makokoba University · Core Essentials',
+    headlineTop: 'SIGNATURE CREST',
+    headlineNavy: 'BLACK TEE & BUCKET',
+    headlineRedPrefix: 'OFFICIAL',
+    headlineRedMain: 'STREETWEAR FIT',
+    description:
+      'Heavyweight pitch-black Makokoba University crewneck tee paired with the matching embroidered crest bucket hat.',
+    primaryCta: 'Explore Collection',
+    secondaryCta: 'About Our Brands',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.51_28a69022.jpeg',
+    imageAlt: 'Model wearing Makokoba University black crest t-shirt and matching black bucket hat',
+  },
+  {
+    id: 'makokoba-brown-hoodie-front',
+    label: 'MU Heritage Hoodie',
+    kicker: 'Makokoba University · Fleece Outerwear',
+    headlineTop: 'BULAWAYO CLASSIC',
+    headlineNavy: 'EARTH BROWN HOODIE',
+    headlineRedPrefix: 'CRESTED',
+    headlineRedMain: 'PULLOVER FLEECE',
+    description:
+      'Relaxed-fit earth-brown fleece hoodie finished with the circular Makokoba University crest badge on the chest.',
+    primaryCta: 'Explore Collection',
+    secondaryCta: 'About Our Brands',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.54__1__2c929d72.jpeg',
+    imageAlt: 'Front view of earth-brown Makokoba University fleece hoodie with chest crest',
+  },
+  {
+    id: 'makokoba-brown-hoodie-back',
+    label: 'MU Back Graphic',
+    kicker: 'Makokoba University · Artwork Edition',
+    headlineTop: 'EST. IN MAKOKOBA',
+    headlineNavy: 'CAMPUS GRAPHIC',
+    headlineRedPrefix: 'FULL-BACK',
+    headlineRedMain: 'STATEMENT PRINT',
+    description:
+      'High-definition back artwork reading "Makokoba University — Founded on Bulawayo’s Richest Heritage" on heavyweight fleece.',
+    primaryCta: 'Explore Collection',
+    secondaryCta: 'About Our Brands',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.54_3e5096d0.jpeg',
+    imageAlt: 'Back view of brown Makokoba University hoodie featuring full campus graphic artwork',
+  },
+  {
+    id: 'makokoba-cream-tee',
+    label: 'MU Cream Graphic Tee',
+    kicker: 'Makokoba University · Everyday Heritage',
+    headlineTop: 'BULAWAYO HERITAGE',
+    headlineNavy: 'SAND GRAPHIC TEE',
+    headlineRedPrefix: 'PAIR WITH',
+    headlineRedMain: 'KHAKI BUCKET HAT',
+    description:
+      'Relaxed sand-cream tee showcasing the full Makokoba University campus illustration, styled with the khaki crest bucket hat.',
+    primaryCta: 'Explore Collection',
+    secondaryCta: 'About Our Brands',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.55__1__63357e8d.jpeg',
+    imageAlt: 'Model in cream Makokoba University graphic t-shirt and khaki embroidered bucket hat',
+  },
+  {
+    id: 'makokoba-beanie-look',
+    label: 'MU Olive Beanie',
+    kicker: 'Makokoba University · Headwear & Tees',
+    headlineTop: 'OFFSIDE CAMPUS',
+    headlineNavy: 'OLIVE CREST BEANIE',
+    headlineRedPrefix: 'WINTER',
+    headlineRedMain: 'STREET READY',
+    description:
+      'Rib-knit olive Makokoba University beanie topped with the woven circular emblem, styled over the ivory dotted-logo tee.',
+    primaryCta: 'Explore Collection',
+    secondaryCta: 'About Our Brands',
+    image: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.55_eb6f4ce4.jpeg',
+    imageAlt: 'Model wearing olive Makokoba University knit beanie and cream dotted-logo t-shirt',
+  },
+];
+
 export const Hero: React.FC<HeroProps> = ({
   onExploreClick,
   onOpenAbout,
@@ -99,39 +193,7 @@ export const Hero: React.FC<HeroProps> = ({
     };
 
     if (featuredProducts.length === 0) {
-      return [
-        primaryBanner,
-        {
-          id: 'matchday-replicas',
-          label: 'Offside Sportswear',
-          kicker: 'Sportswear · Teamwear · Club Merchandise',
-          headlineTop: 'BEYOND THE KIT',
-          headlineNavy: 'MATCHDAY PRIDE',
-          headlineRedPrefix: 'CLUB & TEAMWEAR',
-          headlineRedMain: 'COLLECTIONS',
-          description:
-            'Customised sportswear, teamwear, and supporter merchandise helping clubs, academies, schools, and associations build identity and commercial value.',
-          primaryCta: 'Shop Collection',
-          secondaryCta: 'About Our Brands',
-          image: '/src/assets/images/product_stealth_jersey_1793037645515.jpg',
-          imageAlt: 'Offside Apparell matchday jersey built for clubs and supporters',
-        },
-        {
-          id: 'workwear-corporate',
-          label: 'Industrial & Corporate',
-          kicker: 'Offside Industrial · Sabeth Corporate Wear',
-          headlineTop: 'BUILT FOR TEAMS',
-          headlineNavy: 'WORKFORCE READY',
-          headlineRedPrefix: 'WORKWEAR &',
-          headlineRedMain: 'UNIFORMS',
-          description:
-            'Protective industrial clothing, PPE outerwear, and tailored corporate uniforms designed for demanding environments and strong brand presentation.',
-          primaryCta: 'Browse Catalog',
-          secondaryCta: 'About Our Brands',
-          image: '/src/assets/images/product_technical_jacket_1793037646546.jpg',
-          imageAlt: 'Offside Industrial and corporate outerwear designed for protection and presentation',
-        },
-      ];
+      return [primaryBanner, ...MAKOKOBA_SLIDES];
     }
 
     const catalogSlides: ContentSlide[] = featuredProducts.map((prod) => ({
@@ -150,7 +212,7 @@ export const Hero: React.FC<HeroProps> = ({
       product: prod,
     }));
 
-    return [primaryBanner, ...catalogSlides];
+    return [primaryBanner, ...MAKOKOBA_SLIDES, ...catalogSlides];
   }, [products]);
 
   const safeIndex = activeIndex % slides.length;
@@ -196,22 +258,23 @@ export const Hero: React.FC<HeroProps> = ({
       onMouseLeave={() => setIsPaused(false)}
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 pb-6 md:pt-7 md:pb-8 space-y-4">
-        {/* Main Content Slider Frame */}
+        {/* Main Content Slider Frame — Uniform height across all slides */}
         <div className="relative bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-[0_12px_40px_rgba(11,27,59,0.08)]">
+          <div className="relative h-[640px] sm:h-[600px] lg:h-[490px] w-full overflow-hidden">
           {activeSlide.isFullArtworkBanner ? (
-            <div className="relative bg-[#F6F8FC]">
+            <div className="relative h-full flex flex-col bg-[#F6F8FC]">
               {/* Primary Attached Brand Artwork */}
-              <div className="relative w-full aspect-[16/6.2] min-h-[220px] sm:min-h-[300px] lg:min-h-[420px] overflow-hidden bg-gradient-to-r from-[#F6F8FC] via-white to-[#0B1B3B]">
+              <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-gradient-to-r from-[#F6F8FC] via-white to-[#0B1B3B]">
                 <img
                   src={activeSlide.image}
                   alt={activeSlide.imageAlt}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover object-center transition-transform duration-700"
+                  className="absolute inset-0 w-full h-full object-cover object-center transition-transform duration-700"
                 />
               </div>
 
               {/* Clean Interactive CTA & Navigation Strip */}
-              <div className="bg-white border-t border-slate-200 px-5 sm:px-8 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="shrink-0 bg-white border-t border-slate-200 px-5 sm:px-8 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                     <span className="font-bold text-[#0B1B3B] uppercase tracking-wider">
@@ -247,9 +310,9 @@ export const Hero: React.FC<HeroProps> = ({
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch min-h-[380px] lg:min-h-[470px] bg-[#F7F9FC]">
+            <div className="grid grid-cols-1 lg:grid-cols-12 grid-rows-[1fr_250px] sm:grid-rows-[1fr_260px] lg:grid-rows-1 h-full bg-[#F7F9FC] overflow-hidden">
               {/* Left Editorial Typography Panel */}
-              <div className="lg:col-span-7 p-6 sm:p-10 lg:p-12 flex flex-col justify-between">
+              <div className="lg:col-span-7 p-5 sm:p-8 lg:p-10 flex flex-col justify-between min-h-0 overflow-hidden">
                 <div>
                   <div className="flex items-center gap-2.5 mb-3">
                     <img
@@ -279,7 +342,7 @@ export const Hero: React.FC<HeroProps> = ({
                     </span>
                   </h1>
 
-                  <p className="text-sm sm:text-base text-slate-700 max-w-xl leading-relaxed mb-5 line-clamp-3">
+                  <p className="text-sm sm:text-base text-slate-700 max-w-xl leading-relaxed mb-4 line-clamp-2 sm:line-clamp-3">
                     {activeSlide.description}
                   </p>
 
@@ -302,11 +365,11 @@ export const Hero: React.FC<HeroProps> = ({
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center gap-3 mb-5">
+                  <div className="flex flex-wrap items-center gap-3 mb-2">
                     <button
                       type="button"
                       onClick={handlePrimaryAction}
-                      className="px-6 py-3 bg-[#0B1B3B] hover:bg-[#132954] text-white text-xs font-bold uppercase tracking-wider rounded-lg transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                      className="px-6 py-2.5 bg-[#0B1B3B] hover:bg-[#132954] text-white text-xs font-bold uppercase tracking-wider rounded-lg transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <span>{activeSlide.primaryCta}</span>
                       <ArrowRight className="w-4 h-4" />
@@ -314,7 +377,7 @@ export const Hero: React.FC<HeroProps> = ({
                     <button
                       type="button"
                       onClick={handleSecondaryAction}
-                      className="px-5 py-3 bg-[#D62328] hover:bg-[#B31B20] text-white text-xs font-bold uppercase tracking-wider rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      className="px-5 py-2.5 bg-[#D62328] hover:bg-[#B31B20] text-white text-xs font-bold uppercase tracking-wider rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       {activeSlide.product && activeSlide.product.inStock ? (
                         <Plus className="w-3.5 h-3.5" />
@@ -327,7 +390,7 @@ export const Hero: React.FC<HeroProps> = ({
                 </div>
 
                 {/* Matching 5-Icon Club Value Strip */}
-                <div className="mt-7 pt-5 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="mt-3 pt-3 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-2.5">
                   {CLUB_PILLARS.map((pillar) => {
                     const Icon = pillar.icon;
                     return (
@@ -345,7 +408,7 @@ export const Hero: React.FC<HeroProps> = ({
               </div>
 
               {/* Right Deep Navy + Crimson Framed Visual Column */}
-              <div className="lg:col-span-5 relative bg-[#0B1B3B] overflow-hidden min-h-[260px] lg:min-h-full">
+              <div className="lg:col-span-5 relative bg-[#0B1B3B] overflow-hidden h-full">
                 <div
                   aria-hidden="true"
                   className="hidden lg:block absolute -left-8 inset-y-0 w-16 bg-[#D62328] -skew-x-6 z-10 pointer-events-none"
@@ -359,31 +422,36 @@ export const Hero: React.FC<HeroProps> = ({
                   src={activeSlide.image}
                   alt={activeSlide.imageAlt}
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover object-center opacity-90 transition-transform duration-700"
+                  className="absolute inset-0 w-full h-full object-cover object-top opacity-95 transition-transform duration-700"
                 />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#0B1B3B]/90 via-[#0B1B3B]/20 to-transparent pointer-events-none" />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0B1B3B]/90 via-[#0B1B3B]/15 to-transparent pointer-events-none" />
 
                 <div className="absolute bottom-5 left-6 right-5 z-20 flex items-end justify-between text-xs text-white">
                   <div>
                     <span className="font-bold uppercase tracking-wider block text-[11px] text-[#F8FAFC]">
-                      {activeSlide.product ? activeSlide.product.category : 'Offside Apparell'}
+                      {activeSlide.product
+                        ? activeSlide.product.category
+                        : activeSlide.id.startsWith('makokoba-')
+                        ? 'Makokoba University'
+                        : 'Offside Apparell'}
                     </span>
                     <span className="text-slate-300 text-[11px]">More Than Just A Kit</span>
                   </div>
                   <span className="font-mono text-xs font-bold text-[#FF6B6E] tabular-nums">
-                    0{safeIndex + 1} / 0{slides.length}
+                    {String(safeIndex + 1).padStart(2, '0')} / {String(slides.length).padStart(2, '0')}
                   </span>
                 </div>
               </div>
             </div>
           )}
+          </div>
 
           {/* Left / Right Slider Controls */}
           <button
             type="button"
             onClick={handlePrev}
             aria-label="Previous slide"
-            className="hidden sm:flex absolute left-3 top-1/2 -translate-y-1/2 z-30 w-9 h-9 rounded-full bg-white/95 hover:bg-white text-[#0B1B3B] border border-slate-200 shadow-md items-center justify-center transition-transform hover:scale-105 cursor-pointer"
+            className="hidden sm:flex absolute left-3 top-[300px] lg:top-[245px] -translate-y-1/2 z-30 w-9 h-9 rounded-full bg-white/95 hover:bg-white text-[#0B1B3B] border border-slate-200 shadow-md items-center justify-center transition-transform hover:scale-105 cursor-pointer"
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
@@ -392,21 +460,13 @@ export const Hero: React.FC<HeroProps> = ({
             type="button"
             onClick={handleNext}
             aria-label="Next slide"
-            className="hidden sm:flex absolute right-3 top-1/2 -translate-y-1/2 z-30 w-9 h-9 rounded-full bg-white/95 hover:bg-white text-[#0B1B3B] border border-slate-200 shadow-md items-center justify-center transition-transform hover:scale-105 cursor-pointer"
+            className="hidden sm:flex absolute right-3 top-[300px] lg:top-[245px] -translate-y-1/2 z-30 w-9 h-9 rounded-full bg-white/95 hover:bg-white text-[#0B1B3B] border border-slate-200 shadow-md items-center justify-center transition-transform hover:scale-105 cursor-pointer"
           >
             <ChevronRight className="w-4 h-4" />
           </button>
 
-          {/* Bottom Content Slider Switcher Tabs */}
-          <div
-            className={`grid bg-[#0B1B3B] border-t border-[#152B56] ${
-              slides.length === 4
-                ? 'grid-cols-2 lg:grid-cols-4'
-                : slides.length === 2
-                ? 'grid-cols-2'
-                : 'grid-cols-3'
-            }`}
-          >
+          {/* Bottom Content Slider Switcher Tabs — Uniform fixed size */}
+          <div className="flex overflow-x-auto bg-[#0B1B3B] border-t border-[#152B56] divide-x divide-[#152B56]/80">
             {slides.map((slide, idx) => {
               const isActive = idx === safeIndex;
               return (
@@ -414,19 +474,19 @@ export const Hero: React.FC<HeroProps> = ({
                   key={slide.id}
                   type="button"
                   onClick={() => setActiveIndex(idx)}
-                  className={`relative px-3 sm:px-5 py-3 text-left transition-colors cursor-pointer ${
+                  className={`relative px-3.5 py-2.5 text-left transition-colors cursor-pointer shrink-0 w-[168px] h-[56px] flex flex-col justify-center ${
                     isActive ? 'bg-[#132954] text-white' : 'text-slate-300 hover:bg-[#102348] hover:text-white'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-[11px] font-bold tabular-nums text-[#FF6B6E]">
-                      0{idx + 1}
+                      {String(idx + 1).padStart(2, '0')}
                     </span>
-                    <span className="hidden md:inline text-[11px] text-slate-300 truncate">
-                      {slide.kicker}
+                    <span className="hidden lg:inline text-[10px] text-slate-300 truncate max-w-[110px]">
+                      {slide.id.startsWith('makokoba-') ? 'Makokoba' : slide.product ? 'Catalog' : 'Featured'}
                     </span>
                   </div>
-                  <span className="block text-xs sm:text-sm font-semibold truncate mt-0.5">
+                  <span className="block text-xs font-semibold truncate mt-0.5">
                     {slide.label}
                   </span>
                   {isActive && (

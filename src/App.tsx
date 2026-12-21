@@ -627,6 +627,8 @@ export default function App() {
       stockBySize?: Partial<Record<GarmentSize, number>>;
       stockFloor?: number;
       stockCeiling?: number;
+      image?: string;
+      detailImage?: string;
     }
   ) => {
     if (isCustomOpsUser && authToken) {

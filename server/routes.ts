@@ -1,12 +1,16 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import express from 'express';
 import type { Request, Response, NextFunction, Express } from 'express';
 import {
+  dbClearSavedMysqlUrl,
   dbCreateSqliteBackupFile,
   dbExportSqlDump,
   dbFlushMysql,
   dbPullFromMysql,
   dbPushToMysql,
+  dbSaveAndConnectMysqlUrl,
   dbTestMysqlConnection,
 } from './database.ts';
 import {
@@ -34,6 +38,7 @@ import {
   getPublicStoreOverlay,
   getServerDatabaseStats,
   HttpError,
+  listAllRegisteredAccounts,
   listRightsProfiles,
   listStaffAccounts,
   normalizeStaffPermissions,
@@ -663,6 +668,230 @@ export function registerApiRoutes(app: Express): void {
   );
 
   app.post(
+    '/api/store/database/mysql/connection',
+    requireWooOperator,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const action = String(req.body?.action || 'save').toLowerCase();
+        if (action === 'clear') {
+          const result = await dbClearSavedMysqlUrl();
+          res.json({ action: 'clear', ...result, stats: getServerDatabaseStats() });
+          return;
+        }
+        let connectionString =
+          typeof req.body?.connectionString === 'string' ? req.body.connectionString.trim() : '';
+
+        if (!connectionString) {
+          const host = typeof req.body?.host === 'string' ? req.body.host.trim() : '';
+          const database = typeof req.body?.database === 'string' ? req.body.database.trim() : '';
+          const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+          const password = typeof req.body?.password === 'string' ? req.body.password : '';
+          const portRaw = Number(req.body?.port ?? 3306);
+          const port =
+            Number.isFinite(portRaw) && portRaw >= 1 && portRaw <= 65535 ? Math.floor(portRaw) : 3306;
+
+          if (!host || !database || !username) {
+            res.status(400).json({
+              error:
+                'Database Host, Database Name, and Database Username are required (or paste a full mysql:// connection string).',
+            });
+            return;
+          }
+          if (!/^[a-zA-Z0-9.-]+$/.test(host) && !/^\[[a-fA-F0-9:]+\]$/.test(host)) {
+            res.status(400).json({
+              error: 'Database Host must be a valid hostname, server URL host (without https://), or IP address.',
+            });
+            return;
+          }
+          connectionString = `mysql://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${host}:${port}/${encodeURIComponent(database)}`;
+        }
+
+        const result = await dbSaveAndConnectMysqlUrl(connectionString);
+        res.json({ action: 'save', ...result, stats: getServerDatabaseStats() });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  // ================= REGISTERED USERS DIRECTORY (ALL STAFF + SUPERUSER + FIREBASE ADMIN) =================
+
+  app.get(
+    '/api/admin/users',
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const verifiedSession = verifySessionToken(token);
+      if (verifiedSession) {
+        const account = getAccountById(verifiedSession.sub);
+        if (account) {
+          const hasOpsAccess =
+            account.role === 'superuser' ||
+            (account.role === 'staff' &&
+              Array.isArray(account.permissions) &&
+              account.permissions.some((p) => ALL_STAFF_PERMISSIONS.includes(p)));
+          if (!hasOpsAccess) {
+            res.status(403).json({ error: 'Only staff and administrators can view signed-up users.' });
+            return;
+          }
+          req.sessionUser = account;
+          next();
+          return;
+        }
+      }
+      const firebaseUser = await verifyFirebaseIdToken(token);
+      const adminEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'blujay1809@gmail.com')
+        .trim()
+        .toLowerCase();
+      if (firebaseUser && firebaseUser.email.toLowerCase() === adminEmail) {
+        next();
+        return;
+      }
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    },
+    (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ users: listAllRegisteredAccounts() });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  // ================= PRODUCT IMAGE UPLOADS (CONFINED TO .data/uploads) =================
+
+  const UPLOADS_ROOT = path.resolve(process.cwd(), '.data', 'uploads');
+  const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+  const SAFE_UPLOAD_FILENAME = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.(jpg|png|webp|gif)$/i;
+  const EXT_TO_CONTENT_TYPE: Record<string, string> = {
+    '.jpg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+  };
+
+  function detectImageExtension(buf: Buffer): 'jpg' | 'png' | 'webp' | 'gif' | null {
+    if (buf.length < 12) return null;
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'gif';
+    if (
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50
+    ) {
+      return 'webp';
+    }
+    return null;
+  }
+
+  app.get('/api/uploads/:filename', (req: Request, res: Response) => {
+    const filename = String(req.params.filename || '').trim();
+    if (!SAFE_UPLOAD_FILENAME.test(filename)) {
+      res.status(400).json({ error: 'Invalid filename.' });
+      return;
+    }
+    const targetPath = path.resolve(UPLOADS_ROOT, filename);
+    if (!targetPath.startsWith(UPLOADS_ROOT + path.sep)) {
+      res.status(400).json({ error: 'Invalid file path.' });
+      return;
+    }
+    if (!fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Image not found.' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    res.setHeader('Content-Type', EXT_TO_CONTENT_TYPE[ext] || 'application/octet-stream');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    fs.createReadStream(targetPath).pipe(res);
+  });
+
+  app.post(
+    '/api/store/products/upload-image',
+    express.json({ limit: '6mb' }),
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Authentication required to upload product images.' });
+        return;
+      }
+      const verifiedSession = verifySessionToken(token);
+      if (verifiedSession) {
+        const account = getAccountById(verifiedSession.sub);
+        if (account) {
+          const allowed =
+            account.role === 'superuser' ||
+            (account.role === 'staff' &&
+              Array.isArray(account.permissions) &&
+              account.permissions.includes('manage_catalog_variants'));
+          if (!allowed) {
+            res.status(403).json({ error: 'Your rights profile does not allow uploading product images.' });
+            return;
+          }
+          req.sessionUser = account;
+          next();
+          return;
+        }
+      }
+      const firebaseUser = await verifyFirebaseIdToken(token);
+      const adminEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'blujay1809@gmail.com')
+        .trim()
+        .toLowerCase();
+      if (firebaseUser && firebaseUser.email.toLowerCase() === adminEmail) {
+        next();
+        return;
+      }
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    },
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+        const match = /^data:image\/(jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+        if (!match) {
+          res.status(400).json({ error: 'Please select a valid JPEG, PNG, WebP, or GIF image file.' });
+          return;
+        }
+        const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+        if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) {
+          res.status(400).json({ error: 'Image file must be 4 MB or smaller.' });
+          return;
+        }
+        const detectedExt = detectImageExtension(buffer);
+        if (!detectedExt) {
+          res.status(400).json({ error: 'Uploaded file does not match a valid image signature.' });
+          return;
+        }
+        if (!fs.existsSync(UPLOADS_ROOT)) {
+          fs.mkdirSync(UPLOADS_ROOT, { recursive: true, mode: 0o755 });
+        }
+        const filename = `${crypto.randomUUID()}.${detectedExt}`;
+        const destPath = path.resolve(UPLOADS_ROOT, filename);
+        if (!destPath.startsWith(UPLOADS_ROOT + path.sep)) {
+          res.status(400).json({ error: 'Invalid destination path.' });
+          return;
+        }
+        fs.writeFileSync(destPath, buffer);
+        res.status(201).json({
+          url: `/api/uploads/${filename}`,
+          bytes: buffer.length,
+          format: detectedExt,
+        });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
     '/api/store/products',
     requirePermission(['manage_catalog_variants']),
     (req: AuthenticatedRequest, res: Response) => {
@@ -697,6 +926,8 @@ export function registerApiRoutes(app: Express): void {
           stockCeiling?: number;
           price?: number;
           compareAtPrice?: number;
+          image?: string;
+          detailImage?: string;
         };
 
         const actor = req.sessionUser!;
@@ -707,7 +938,9 @@ export function registerApiRoutes(app: Express): void {
             patch.sizes !== undefined ||
             patch.colors !== undefined ||
             patch.price !== undefined ||
-            patch.compareAtPrice !== undefined;
+            patch.compareAtPrice !== undefined ||
+            patch.image !== undefined ||
+            patch.detailImage !== undefined;
           const touchesStockThresholds =
             patch.stockBySize !== undefined ||
             patch.stockFloor !== undefined ||
@@ -715,7 +948,7 @@ export function registerApiRoutes(app: Express): void {
 
           if (touchesCatalogVariants && !actor.permissions.includes('manage_catalog_variants')) {
             res.status(403).json({
-              error: 'Your rights profile does not allow modifying inventory categories, sizing types, sizes, colors, or pricing.',
+              error: 'Your rights profile does not allow modifying inventory categories, sizing types, sizes, colors, imagery, or pricing.',
             });
             return;
           }

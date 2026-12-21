@@ -30,6 +30,8 @@ import {
 } from '../services/firestore';
 import {
   fetchStaffList,
+  fetchAllRegisteredUsersApi,
+  uploadProductImageApi,
   createStaffAccountApi,
   updateStaffAccountApi,
   deleteStaffAccountApi,
@@ -49,6 +51,9 @@ import {
   fetchDatabaseStatsApi,
   downloadDatabaseExportApi,
   syncMysqlDatabaseApi,
+  saveMysqlConnectionStringApi,
+  clearMysqlConnectionStringApi,
+  type RegisteredUserSummary,
   type ServerDatabaseStats,
   type PublicStoreOverlay,
 } from '../services/authApi';
@@ -102,6 +107,7 @@ import {
   Link2,
   Database,
   Download,
+  Upload,
 } from 'lucide-react';
 
 interface AdminPanelModalProps {
@@ -129,6 +135,8 @@ interface AdminPanelModalProps {
       stockBySize?: Partial<Record<GarmentSize, number>>;
       stockFloor?: number;
       stockCeiling?: number;
+      image?: string;
+      detailImage?: string;
     }
   ) => Promise<void>;
   onDeleteProduct: (productId: string) => Promise<void> | void;
@@ -230,7 +238,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     if (canViewDispatch) tabs.push('dispatch');
     if (canManageCatalog) tabs.push('products');
     if (canViewStock) tabs.push('stock');
-    if (isSuperuser) tabs.push('staff');
+    if (hasAnyAccess) tabs.push('staff');
     if (canManageIntegrations) {
       tabs.push('discounts');
       tabs.push('integrations');
@@ -242,7 +250,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [activeTab, setActiveTab] = useState<AdminTab>('products');
   const [productsSubView, setProductsSubView] = useState<'inventory' | 'collections' | 'add'>('inventory');
   const [commerceSubView, setCommerceSubView] = useState<'all' | 'pricing' | 'woocommerce' | 'logs'>('all');
-  const [staffSubView, setStaffSubView] = useState<'directory' | 'profiles' | 'create'>('directory');
+  const [staffSubView, setStaffSubView] = useState<'users' | 'directory' | 'profiles' | 'create'>('users');
 
   const [stockSearch, setStockSearch] = useState('');
   const [stockStatusFilter, setStockStatusFilter] = useState<
@@ -250,8 +258,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   >('all');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
 
-  // Superuser Staff Accounts & User Rights Profiles Management state
+  // Superuser Staff Accounts & Registered Users Directory state
   const [staffList, setStaffList] = useState<StaffMemberSummary[]>([]);
+  const [registeredUsers, setRegisteredUsers] = useState<RegisteredUserSummary[]>([]);
+  const [isLoadingUsers, setIsLoadingUsers] = useState(false);
+  const [usersError, setUsersError] = useState<string | null>(null);
+  const [usersSearch, setUsersSearch] = useState('');
+  const [usersRoleFilter, setUsersRoleFilter] = useState<'all' | 'customer' | 'staff' | 'superuser'>('all');
   const [rightsProfiles, setRightsProfiles] = useState<RightsProfileDefinition[]>(DEFAULT_RIGHTS_PROFILES);
   const [isLoadingStaff, setIsLoadingStaff] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
@@ -320,6 +333,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [editColorHex, setEditColorHex] = useState('#1B2028');
   const [editFloor, setEditFloor] = useState<number>(DEFAULT_STOCK_FLOOR);
   const [editCeiling, setEditCeiling] = useState<number>(DEFAULT_STOCK_CEILING);
+  const [editImage, setEditImage] = useState<string>('');
+  const [isUploadingEditImage, setIsUploadingEditImage] = useState(false);
+  const [isUploadingNewImage, setIsUploadingNewImage] = useState(false);
   const [editFormError, setEditFormError] = useState<string | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
@@ -428,7 +444,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [dbStats, setDbStats] = useState<ServerDatabaseStats | null>(null);
   const [isLoadingDbStats, setIsLoadingDbStats] = useState(false);
   const [isExportingDb, setIsExportingDb] = useState<'db' | 'sql' | null>(null);
-  const [isSyncingMysql, setIsSyncingMysql] = useState<'test' | 'pull' | 'push' | null>(null);
+  const [isSyncingMysql, setIsSyncingMysql] = useState<'test' | 'pull' | 'push' | 'save_url' | 'clear_url' | null>(null);
+  const [mysqlInputMode, setMysqlInputMode] = useState<'fields' | 'url'>('fields');
+  const [mysqlHostDraft, setMysqlHostDraft] = useState('localhost');
+  const [mysqlPortDraft, setMysqlPortDraft] = useState('3306');
+  const [mysqlDbNameDraft, setMysqlDbNameDraft] = useState('');
+  const [mysqlUserDraft, setMysqlUserDraft] = useState('');
+  const [mysqlPasswordDraft, setMysqlPasswordDraft] = useState('');
+  const [mysqlUrlDraft, setMysqlUrlDraft] = useState('');
   const [isSyncingFirestoreCatalog, setIsSyncingFirestoreCatalog] = useState(false);
   const [firestoreSyncNotice, setFirestoreSyncNotice] = useState<string | null>(null);
 
@@ -590,6 +613,81 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setIsLoadingDbStats(false);
     }
   }, [resolveOpsToken]);
+
+  const loadRegisteredUsers = useCallback(async () => {
+    const token = await resolveOpsToken();
+    if (!token) return;
+    setIsLoadingUsers(true);
+    setUsersError(null);
+    try {
+      const res = await fetchAllRegisteredUsersApi(token);
+      setRegisteredUsers(res.users || []);
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Unable to load signed-up users.');
+    } finally {
+      setIsLoadingUsers(false);
+    }
+  }, [resolveOpsToken]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'staff') return;
+    void loadRegisteredUsers();
+  }, [isOpen, activeTab, loadRegisteredUsers]);
+
+  const handleProductImageFileSelect = async (
+    file: File | null,
+    target: 'new' | 'edit'
+  ) => {
+    if (!file) return;
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
+    if (!allowedTypes.includes(file.type.toLowerCase())) {
+      const msg = 'Please select a JPEG, PNG, WebP, or GIF image file.';
+      if (target === 'new') setNewFormError(msg);
+      else setEditFormError(msg);
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      const msg = 'Image file must be 4 MB or smaller.';
+      if (target === 'new') setNewFormError(msg);
+      else setEditFormError(msg);
+      return;
+    }
+    const token = await resolveOpsToken();
+    if (!token) {
+      const msg = 'Please sign in again before uploading images.';
+      if (target === 'new') setNewFormError(msg);
+      else setEditFormError(msg);
+      return;
+    }
+    if (target === 'new') {
+      setIsUploadingNewImage(true);
+      setNewFormError(null);
+    } else {
+      setIsUploadingEditImage(true);
+      setEditFormError(null);
+    }
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Could not read the selected file.'));
+        reader.readAsDataURL(file);
+      });
+      const res = await uploadProductImageApi(token, dataUrl);
+      if (target === 'new') {
+        setNewImage(res.url);
+      } else {
+        setEditImage(res.url);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Image upload failed.';
+      if (target === 'new') setNewFormError(msg);
+      else setEditFormError(msg);
+    } finally {
+      if (target === 'new') setIsUploadingNewImage(false);
+      else setIsUploadingEditImage(false);
+    }
+  };
 
   useEffect(() => {
     if (!isOpen || (activeTab !== 'home' && activeTab !== 'integrations')) return;
@@ -1010,6 +1108,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     setEditColors([...product.colors]);
     setEditFloor(getProductFloor(product));
     setEditCeiling(getProductCeiling(product));
+    setEditImage(product.image || '');
     setEditColorName('');
     setEditColorHex('#22C55E');
     setEditFormError(null);
@@ -1091,6 +1190,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
         stockBySize: editStockBySize,
         stockFloor: safeFloor,
         stockCeiling: safeCeiling,
+        ...(editImage.trim() ? { image: editImage.trim() } : {}),
       });
       setEditingProduct(null);
     } finally {
@@ -1318,13 +1418,15 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     if (activeTab === 'stock') return { section: 'Products', detail: 'Stock & alarms' };
     if (activeTab === 'staff') {
       return {
-        section: 'Staff & Rights',
+        section: isSuperuser ? 'Users & Staff' : 'Signed-up Users',
         detail:
-          staffSubView === 'profiles'
+          staffSubView === 'users' || !isSuperuser
+            ? 'All users'
+            : staffSubView === 'profiles'
             ? 'Rights profiles'
             : staffSubView === 'create'
             ? 'Add staff'
-            : 'Directory',
+            : 'Team directory',
       };
     }
     if (activeTab === 'discounts') return { section: 'Discounts', detail: 'Promotions & markdowns' };
@@ -1590,14 +1692,14 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               </div>
             )}
 
-            {/* Customers & Staff */}
-            {isSuperuser && (
+            {/* Signed-up Users & Staff */}
+            {allowedTabs.includes('staff') && (
               <div>
                 <button
                   type="button"
                   onClick={() => {
                     setActiveTab('staff');
-                    setStaffSubView('directory');
+                    setStaffSubView('users');
                   }}
                   className={navItemClass(activeTab === 'staff')}
                 >
@@ -1608,7 +1710,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         activeTab === 'staff' ? 'text-white' : 'text-[#8e8e93]'
                       }`}
                     />
-                    <span className="truncate">Staff &amp; Rights</span>
+                    <span className="truncate">{isSuperuser ? 'Users & Staff' : 'Signed-up Users'}</span>
                   </span>
                 </button>
 
@@ -1616,25 +1718,36 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   <div className="hidden sm:flex flex-col mt-0.5 mb-1.5 space-y-0.5">
                     <button
                       type="button"
-                      onClick={() => setStaffSubView('directory')}
-                      className={subNavClass(staffSubView === 'directory')}
+                      onClick={() => setStaffSubView('users')}
+                      className={subNavClass(staffSubView === 'users')}
                     >
-                      Team directory
+                      All users
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setStaffSubView('profiles')}
-                      className={subNavClass(staffSubView === 'profiles')}
-                    >
-                      Rights profiles
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStaffSubView('create')}
-                      className={subNavClass(staffSubView === 'create')}
-                    >
-                      Provision staff
-                    </button>
+                    {isSuperuser && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setStaffSubView('directory')}
+                          className={subNavClass(staffSubView === 'directory')}
+                        >
+                          Team directory
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setStaffSubView('profiles')}
+                          className={subNavClass(staffSubView === 'profiles')}
+                        >
+                          Rights profiles
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setStaffSubView('create')}
+                          className={subNavClass(staffSubView === 'create')}
+                        >
+                          Provision staff
+                        </button>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -2178,11 +2291,261 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     >
                       cPanel MySQL ({dbStats.mysql.host} / {dbStats.mysql.database}):{' '}
                       <span className="font-medium capitalize">{dbStats.mysql.status}</span>
+                      {dbStats.mysql.source === 'saved'
+                        ? ' · Saved link'
+                        : dbStats.mysql.source === 'env'
+                        ? ' · Env var'
+                        : ''}
                       {dbStats.mysql.pendingWrites > 0
                         ? ` · ${dbStats.mysql.pendingWrites} pending writes`
                         : ''}
                       {dbStats.mysql.lastError ? ` · ${dbStats.mysql.lastError}` : ''}
                     </div>
+                  )}
+
+                  {/* Admin MySQL Connection String & Credentials Input */}
+                  {canManageIntegrations && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const token = await resolveOpsToken();
+                        if (!token) return;
+                        setIsSyncingMysql('save_url');
+                        setFirestoreSyncNotice(null);
+                        try {
+                          const res =
+                            mysqlInputMode === 'url'
+                              ? await saveMysqlConnectionStringApi(token, mysqlUrlDraft.trim())
+                              : await saveMysqlConnectionStringApi(token, {
+                                  host: mysqlHostDraft.trim(),
+                                  port: Number(mysqlPortDraft) || 3306,
+                                  database: mysqlDbNameDraft.trim(),
+                                  username: mysqlUserDraft.trim(),
+                                  password: mysqlPasswordDraft,
+                                });
+                          setDbStats(res.stats);
+                          setMysqlUrlDraft('');
+                          setMysqlPasswordDraft('');
+                          setFirestoreSyncNotice(res.message);
+                        } catch (err) {
+                          setFirestoreSyncNotice(
+                            err instanceof Error ? err.message : 'Unable to save MySQL connection settings.'
+                          );
+                        } finally {
+                          setIsSyncingMysql(null);
+                        }
+                      }}
+                      className="p-4 rounded-xl bg-[#141416] border border-[#2c2c31] space-y-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Link2 className="w-3.5 h-3.5 text-emerald-400" />
+                          <span className="text-xs font-semibold text-white">
+                            MySQL Database Connection
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex items-center gap-0.5 p-0.5 bg-[#1b1b1f] border border-[#2e2e33] rounded-lg">
+                            <button
+                              type="button"
+                              onClick={() => setMysqlInputMode('fields')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                                mysqlInputMode === 'fields'
+                                  ? 'bg-white text-[#111113] font-semibold'
+                                  : 'text-[#a1a1aa] hover:text-white'
+                              }`}
+                            >
+                              Database fields
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setMysqlInputMode('url')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                                mysqlInputMode === 'url'
+                                  ? 'bg-white text-[#111113] font-semibold'
+                                  : 'text-[#a1a1aa] hover:text-white'
+                              }`}
+                            >
+                              Connection string
+                            </button>
+                          </div>
+                          {dbStats?.mysql?.source === 'saved' && (
+                            <button
+                              type="button"
+                              disabled={isSyncingMysql !== null}
+                              onClick={async () => {
+                                const token = await resolveOpsToken();
+                                if (!token) return;
+                                setIsSyncingMysql('clear_url');
+                                setFirestoreSyncNotice(null);
+                                try {
+                                  const res = await clearMysqlConnectionStringApi(token);
+                                  setDbStats(res.stats);
+                                  setFirestoreSyncNotice(res.message);
+                                } catch (err) {
+                                  setFirestoreSyncNotice(
+                                    err instanceof Error ? err.message : 'Unable to clear saved link.'
+                                  );
+                                } finally {
+                                  setIsSyncingMysql(null);
+                                }
+                              }}
+                              className="text-[11px] text-rose-300 hover:text-rose-200 underline cursor-pointer"
+                            >
+                              {isSyncingMysql === 'clear_url' ? 'Clearing...' : 'Clear saved link'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {mysqlInputMode === 'fields' ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label
+                              htmlFor="admin-mysql-db-name"
+                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
+                            >
+                              Database Name
+                            </label>
+                            <input
+                              id="admin-mysql-db-name"
+                              type="text"
+                              required
+                              value={mysqlDbNameDraft}
+                              onChange={(e) => setMysqlDbNameDraft(e.target.value)}
+                              placeholder="e.g. username_dbname"
+                              autoComplete="off"
+                              className={`${inputClass} font-mono`}
+                            />
+                            <p className="text-[11px] text-[#71717a] mt-1">
+                              The full name of your database (often includes a prefix like <span className="font-mono text-[#a1a1aa]">username_dbname</span>).
+                            </p>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="admin-mysql-db-user"
+                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
+                            >
+                              Database Username
+                            </label>
+                            <input
+                              id="admin-mysql-db-user"
+                              type="text"
+                              required
+                              value={mysqlUserDraft}
+                              onChange={(e) => setMysqlUserDraft(e.target.value)}
+                              placeholder="e.g. username_dbuser"
+                              autoComplete="off"
+                              className={`${inputClass} font-mono`}
+                            />
+                            <p className="text-[11px] text-[#71717a] mt-1">
+                              The specific user assigned to that database.
+                            </p>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="admin-mysql-db-password"
+                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
+                            >
+                              Database Password
+                            </label>
+                            <input
+                              id="admin-mysql-db-password"
+                              type="password"
+                              value={mysqlPasswordDraft}
+                              onChange={(e) => setMysqlPasswordDraft(e.target.value)}
+                              placeholder="Database user password"
+                              autoComplete="new-password"
+                              className={`${inputClass} font-mono`}
+                            />
+                            <p className="text-[11px] text-[#71717a] mt-1">
+                              The password created for that database user (not your hosting login password).
+                            </p>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="admin-mysql-db-host"
+                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
+                            >
+                              Database Host
+                            </label>
+                            <div className="flex gap-2">
+                              <input
+                                id="admin-mysql-db-host"
+                                type="text"
+                                required
+                                value={mysqlHostDraft}
+                                onChange={(e) => setMysqlHostDraft(e.target.value)}
+                                placeholder="localhost"
+                                autoComplete="off"
+                                className={`${inputClass} flex-1 font-mono`}
+                              />
+                              <input
+                                id="admin-mysql-db-port"
+                                type="number"
+                                min={1}
+                                max={65535}
+                                value={mysqlPortDraft}
+                                onChange={(e) => setMysqlPortDraft(e.target.value)}
+                                aria-label="Database Port"
+                                placeholder="3306"
+                                className={`${inputClass} w-20 font-mono text-center`}
+                              />
+                            </div>
+                            <p className="text-[11px] text-[#71717a] mt-1">
+                              Usually <span className="font-mono text-[#a1a1aa]">localhost</span>, though some hosts provide a specific server URL or IP address (default port 3306).
+                            </p>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="admin-mysql-connection-string"
+                            className="block text-[11px] font-medium text-[#e4e4e7]"
+                          >
+                            Full MySQL Connection String
+                          </label>
+                          <input
+                            id="admin-mysql-connection-string"
+                            type="password"
+                            required
+                            value={mysqlUrlDraft}
+                            onChange={(e) => setMysqlUrlDraft(e.target.value)}
+                            placeholder="mysql://username_dbuser:password@localhost:3306/username_dbname"
+                            autoComplete="off"
+                            className={`${inputClass} w-full font-mono`}
+                          />
+                          <p className="text-[11px] text-[#71717a]">
+                            Format: <span className="font-mono text-[#a1a1aa]">mysql://db_user:db_password@db_host:3306/db_name</span>
+                          </p>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <p className="text-[11px] text-[#71717a]">
+                          Stored strictly server-side (never exposed to browsers). For permanent persistence across GitHub redeploys, also set{' '}
+                          <span className="font-mono text-[#a1a1aa]">DATABASE_URL</span> in your host environment variables.
+                        </p>
+                        <button
+                          type="submit"
+                          disabled={
+                            isSyncingMysql !== null ||
+                            (mysqlInputMode === 'url'
+                              ? !mysqlUrlDraft.trim()
+                              : !mysqlHostDraft.trim() ||
+                                !mysqlDbNameDraft.trim() ||
+                                !mysqlUserDraft.trim())
+                          }
+                          className={`${primaryBtnClass} shrink-0 disabled:opacity-50`}
+                        >
+                          <Database className="w-3.5 h-3.5" />
+                          <span>{isSyncingMysql === 'save_url' ? 'Connecting...' : 'Connect & Save'}</span>
+                        </button>
+                      </div>
+                    </form>
                   )}
 
                   {firestoreSyncNotice && (
@@ -2938,6 +3301,54 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </div>
                     </div>
 
+                    {/* Product Photo Upload & URL */}
+                    <div className="pt-4 border-t border-[#2a2a2f] space-y-2.5">
+                      <label className="text-xs font-medium text-[#e4e4e7] flex items-center gap-1.5">
+                        <Upload className="w-3.5 h-3.5 text-[#a1a1aa]" />
+                        <span>Product photo</span>
+                      </label>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                        <div className="w-16 h-16 rounded-lg overflow-hidden bg-[#141416] border border-[#2c2c31] shrink-0 flex items-center justify-center">
+                          {editImage ? (
+                            <img
+                              src={editImage}
+                              alt={editingProduct.title}
+                              className="w-full h-full object-cover object-top"
+                            />
+                          ) : (
+                            <Package className="w-5 h-5 text-[#52525b]" />
+                          )}
+                        </div>
+                        <div className="flex-1 space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className={`${secondaryBtnClass} cursor-pointer`}>
+                              <Upload className="w-3.5 h-3.5" />
+                              <span>{isUploadingEditImage ? 'Uploading...' : 'Upload photo'}</span>
+                              <input
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp,image/gif"
+                                disabled={isUploadingEditImage}
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] || null;
+                                  e.target.value = '';
+                                  void handleProductImageFileSelect(f, 'edit');
+                                }}
+                                className="sr-only"
+                              />
+                            </label>
+                            <span className="text-[11px] text-[#71717a]">JPEG, PNG, WebP, or GIF (max 4 MB)</span>
+                          </div>
+                          <input
+                            type="text"
+                            value={editImage}
+                            onChange={(e) => setEditImage(e.target.value)}
+                            placeholder="Or paste an https:// image URL"
+                            className={`${inputClass} font-mono`}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
                     {/* Color Variants */}
                     <div className="pt-4 border-t border-[#2a2a2f] space-y-3">
                       <label className="text-xs font-medium text-[#e4e4e7] flex items-center gap-1.5">
@@ -3417,24 +3828,64 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         )}
                       </div>
 
-                      {/* Image Selection */}
-                      <div>
-                        <label className="block text-[#a1a1aa] font-medium mb-1.5">
+                      {/* Image Selection & File Upload */}
+                      <div className="space-y-2.5">
+                        <label className="block text-[#a1a1aa] font-medium">
                           Product imagery
                         </label>
-                        <div className="grid grid-cols-3 gap-2 mb-2">
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-lg bg-[#141416] border border-[#2c2c31]">
+                          <div className="w-16 h-16 rounded-lg overflow-hidden bg-[#18181b] border border-[#303036] shrink-0 flex items-center justify-center">
+                            {newImage ? (
+                              <img
+                                src={newImage}
+                                alt="Selected product preview"
+                                className="w-full h-full object-cover object-top"
+                              />
+                            ) : (
+                              <Package className="w-5 h-5 text-[#52525b]" />
+                            )}
+                          </div>
+                          <div className="flex-1 space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <label className={`${secondaryBtnClass} cursor-pointer`}>
+                                <Upload className="w-3.5 h-3.5" />
+                                <span>{isUploadingNewImage ? 'Uploading...' : 'Upload product photo'}</span>
+                                <input
+                                  type="file"
+                                  accept="image/jpeg,image/png,image/webp,image/gif"
+                                  disabled={isUploadingNewImage}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    void handleProductImageFileSelect(f, 'new');
+                                  }}
+                                  className="sr-only"
+                                />
+                              </label>
+                              <span className="text-[11px] text-[#71717a]">JPEG, PNG, WebP, or GIF (max 4 MB)</span>
+                            </div>
+                            <input
+                              type="text"
+                              value={newImage}
+                              onChange={(e) => setNewImage(e.target.value)}
+                              placeholder="Or paste a custom image path / https:// URL"
+                              className={`${inputClass} font-mono`}
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
                           {[
                             {
-                              label: 'Stealth Top',
-                              path: '/src/assets/images/product_stealth_jersey_1793037645515.jpg',
+                              label: 'MU Duo Campaign',
+                              path: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.51__1__47f1d07e.jpeg',
                             },
                             {
-                              label: 'Tech Outerwear',
-                              path: '/src/assets/images/product_technical_jacket_1793037646546.jpg',
+                              label: 'MU Brown Hoodie',
+                              path: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.54__1__2c929d72.jpeg',
                             },
                             {
-                              label: 'Kinetic Shorts',
-                              path: '/src/assets/images/product_compression_tights_1793037646698.jpg',
+                              label: 'MU Cream Tee',
+                              path: '/assets/aistudio/WhatsApp_Image_2026-12-19_at_15.51.55__1__63357e8d.jpeg',
                             },
                           ].map((preset) => (
                             <div
@@ -3449,19 +3900,12 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                               <img
                                 src={preset.path}
                                 alt={preset.label}
-                                className="w-8 h-8 rounded object-cover shrink-0"
+                                className="w-8 h-8 rounded object-cover object-top shrink-0"
                               />
                               <span className="text-xs text-white truncate">{preset.label}</span>
                             </div>
                           ))}
                         </div>
-                        <input
-                          type="text"
-                          value={newImage}
-                          onChange={(e) => setNewImage(e.target.value)}
-                          placeholder="Custom image path or URL"
-                          className={`${inputClass} font-mono`}
-                        />
                       </div>
 
                       {/* Specs */}
@@ -4440,7 +4884,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           className={secondaryBtnClass}
                         >
                           <Key className="w-3.5 h-3.5" />
-                          <span>{showWooCredsForm ? 'Hide API keys' : 'API settings'}</span>
+                          <span>{showWooCredsForm ? 'Hide REST API' : 'REST API settings'}</span>
                         </button>
                         <button
                           type="button"
@@ -4479,16 +4923,24 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       <div className="p-4 bg-[#141416] border border-[#2c2c31] rounded-lg text-[#d4d4d8] space-y-4">
                         <div className="space-y-1">
                           <p className="font-medium text-white">
-                            Live WooCommerce API Connection (Environment or Saved Server Config)
+                            Live WooCommerce REST API Connection (v3 — Environment or Saved Server Config)
                           </p>
                           <p className="text-[#9a9aa0] leading-relaxed">
-                            When exported from GitHub without environment secrets, save your store URL and WooCommerce REST API keys here. Secrets are stored strictly server-side and never exposed to storefront browsers.
+                            Connect via the WooCommerce REST API (<span className="font-mono text-[#d4d4d8]">/wp-json/wc/v3</span>). In WordPress Admin go to{' '}
+                            <span className="text-white">WooCommerce → Settings → Advanced → REST API → Add Key</span>, choose <span className="text-white">Read/Write</span> permissions, and paste the generated keys below. Secrets stay strictly server-side and are never exposed to storefront browsers.
                           </p>
                           {!wooStatus?.configured && (
                             <p className="text-amber-300 leading-relaxed pt-1">
-                              Products can load via the Public Store API without keys, but fetching Orders requires your WooCommerce Consumer Key (ck_...) and Consumer Secret (cs_...) with Read/Write permissions.
+                              Products can load via the Public Store API without keys, but fetching Orders and syncing stock requires your WooCommerce REST API Consumer Key (ck_...) and Consumer Secret (cs_...) with Read/Write permissions.
                             </p>
                           )}
+                        </div>
+
+                        <div className="p-2.5 rounded-lg bg-[#1a1a1f] border border-[#2b2b32] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-[#a1a1aa]">REST API Base Endpoint</span>
+                          <span className="font-mono text-emerald-300 break-all">
+                            {`${(wooStoreUrlDraft.trim() || 'https://store.offsideapparell.com').replace(/\/+$/, '')}/wp-json/wc/v3/`}
+                          </span>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -4506,7 +4958,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           </div>
                           <div>
                             <label className="block text-[11px] text-[#a1a1aa] mb-1">
-                              Webhook Secret (Optional)
+                              REST API Webhook Secret (Optional)
                             </label>
                             <input
                               type="password"
@@ -4518,7 +4970,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           </div>
                           <div>
                             <label className="block text-[11px] text-[#a1a1aa] mb-1">
-                              Consumer Key (ck_...)
+                              REST API Consumer Key (ck_...)
                             </label>
                             <input
                               type="password"
@@ -4530,7 +4982,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           </div>
                           <div>
                             <label className="block text-[11px] text-[#a1a1aa] mb-1">
-                              Consumer Secret (cs_...)
+                              REST API Consumer Secret (cs_...)
                             </label>
                             <input
                               type="password"
@@ -4546,10 +4998,10 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           <span className="text-[11px] text-[#71717a]">
                             Source:{' '}
                             {wooStatus?.credentialSource === 'env'
-                              ? 'Server environment secrets'
+                              ? 'REST API environment secrets'
                               : wooStatus?.credentialSource === 'saved'
-                              ? 'Saved server configuration'
-                              : 'Public Store API fallback'}
+                              ? 'Saved REST API server configuration'
+                              : 'Public Store API fallback (REST API keys missing)'}
                           </span>
                           <button
                             type="button"
@@ -4584,11 +5036,11 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 setWooConsumerSecretDraft('');
                                 setWooWebhookSecretDraft('');
                                 setWooNotice(
-                                  `WooCommerce API settings saved for ${res.status.storeHost || wooStoreUrlDraft.trim()}.`
+                                  `WooCommerce REST API settings saved for ${res.status.storeHost || wooStoreUrlDraft.trim()}.`
                                 );
                               } catch (err) {
                                 setWooError(
-                                  err instanceof Error ? err.message : 'Failed to save WooCommerce credentials.'
+                                  err instanceof Error ? err.message : 'Failed to save WooCommerce REST API credentials.'
                                 );
                               } finally {
                                 setWooBusyAction(null);
@@ -4598,7 +5050,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           >
                             <Check className="w-3.5 h-3.5" />
                             <span>
-                              {wooBusyAction === 'credentials' ? 'Saving...' : 'Save WooCommerce API'}
+                              {wooBusyAction === 'credentials' ? 'Saving...' : 'Save REST API Settings'}
                             </span>
                           </button>
                         </div>
@@ -5032,40 +5484,191 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
               </div>
             )}
 
-            {/* ================= TAB: STAFF ACCOUNTS & USER RIGHTS PROFILES ================= */}
-            {activeTab === 'staff' && isSuperuser && (
+            {/* ================= TAB: SIGNED-UP USERS, STAFF ACCOUNTS & USER RIGHTS PROFILES ================= */}
+            {activeTab === 'staff' && allowedTabs.includes('staff') && (
               <div className="space-y-5 max-w-6xl">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <h2 className="text-xl font-semibold text-white tracking-tight">
-                      Staff &amp; Rights
+                      {isSuperuser ? 'Users & Staff' : 'Signed-up Users'}
                     </h2>
                     <p className="text-xs text-[#a1a1aa] mt-0.5">
-                      Provision team accounts, manage reusable role profiles, and customize operational permissions.
+                      {isSuperuser
+                        ? 'View every signed-up customer and team account, provision staff, and manage rights profiles.'
+                        : 'Browse all customer and team accounts registered on the storefront.'}
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStaffSubView('profiles');
-                      setShowNewProfileBuilder(!showNewProfileBuilder);
-                    }}
-                    className={primaryBtnClass}
-                  >
-                    <BookmarkPlus className="w-3.5 h-3.5" />
-                    <span>{showNewProfileBuilder ? 'Close profile builder' : 'New rights profile'}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void loadRegisteredUsers()}
+                      disabled={isLoadingUsers}
+                      className={secondaryBtnClass}
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingUsers ? 'animate-spin' : ''}`} />
+                      <span>Refresh users</span>
+                    </button>
+                    {isSuperuser && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStaffSubView('profiles');
+                          setShowNewProfileBuilder(!showNewProfileBuilder);
+                        }}
+                        className={primaryBtnClass}
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5" />
+                        <span>{showNewProfileBuilder ? 'Close profile builder' : 'New rights profile'}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {staffError && (
+                {/* Signed-up Users Directory (Visible to ALL staff & admins) */}
+                {(staffSubView === 'users' || !isSuperuser) && (() => {
+                  const q = usersSearch.trim().toLowerCase();
+                  const filteredUsers = registeredUsers.filter((u) => {
+                    if (usersRoleFilter !== 'all' && u.role !== usersRoleFilter) return false;
+                    if (!q) return true;
+                    return (
+                      u.fullName.toLowerCase().includes(q) ||
+                      u.username.toLowerCase().includes(q) ||
+                      u.email.toLowerCase().includes(q)
+                    );
+                  });
+                  const customerCount = registeredUsers.filter((u) => u.role === 'customer').length;
+                  const staffCount = registeredUsers.filter((u) => u.role === 'staff').length;
+                  const superCount = registeredUsers.filter((u) => u.role === 'superuser').length;
+
+                  return (
+                    <div className={`${panelCardClass} overflow-hidden`}>
+                      <div className="p-4 sm:px-5 border-b border-[#2a2a2f] flex flex-col md:flex-row md:items-center justify-between gap-3">
+                        <div>
+                          <h3 className="text-sm font-semibold text-white">
+                            Signed-up accounts ({registeredUsers.length})
+                          </h3>
+                          <p className="text-[11px] text-[#9a9aa0] mt-0.5">
+                            {customerCount} customers · {staffCount} staff · {superCount} superuser
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="relative">
+                            <Search className="w-3.5 h-3.5 text-[#71717a] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={usersSearch}
+                              onChange={(e) => setUsersSearch(e.target.value)}
+                              placeholder="Search name, @user, email..."
+                              className="bg-[#141416] border border-[#2c2c31] rounded-lg text-white pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:border-[#71717a] w-56"
+                            />
+                          </div>
+                          <div className="flex items-center gap-1 p-0.5 bg-[#141416] border border-[#2a2a2f] rounded-lg">
+                            {(['all', 'customer', 'staff', 'superuser'] as const).map((r) => (
+                              <button
+                                key={r}
+                                type="button"
+                                onClick={() => setUsersRoleFilter(r)}
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-medium capitalize cursor-pointer transition-colors ${
+                                  usersRoleFilter === r
+                                    ? 'bg-white text-[#111113] font-semibold'
+                                    : 'text-[#a1a1aa] hover:text-white'
+                                }`}
+                              >
+                                {r}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {usersError && (
+                        <div className="m-4 p-3 bg-rose-950/50 border border-rose-700/50 rounded-xl text-rose-200 text-xs flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                          <span>{usersError}</span>
+                        </div>
+                      )}
+
+                      {isLoadingUsers ? (
+                        <div className="p-8 text-center text-xs text-[#9a9aa0]">
+                          Loading signed-up users...
+                        </div>
+                      ) : filteredUsers.length === 0 ? (
+                        <div className="p-8 text-center text-xs text-[#9a9aa0]">
+                          {registeredUsers.length === 0
+                            ? 'No users have signed up yet.'
+                            : 'No accounts match your search or role filter.'}
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-[#18181b] text-[#9a9aa0] border-b border-[#2a2a2f]">
+                              <tr>
+                                <th className="px-4 py-2.5 font-medium">User</th>
+                                <th className="px-4 py-2.5 font-medium">Email</th>
+                                <th className="px-4 py-2.5 font-medium">Role</th>
+                                <th className="px-4 py-2.5 font-medium">Status</th>
+                                <th className="px-4 py-2.5 font-medium text-right">Orders</th>
+                                <th className="px-4 py-2.5 font-medium text-right">Joined</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#2a2a2f]">
+                              {filteredUsers.map((u) => (
+                                <tr key={`${u.role}-${u.id}`} className="hover:bg-[#1f1f24] transition-colors">
+                                  <td className="px-4 py-3">
+                                    <div className="font-semibold text-white">{u.fullName}</div>
+                                    <div className="font-mono text-[11px] text-[#8e8e93]">@{u.username}</div>
+                                  </td>
+                                  <td className="px-4 py-3 font-mono text-[#d4d4d8]">{u.email}</td>
+                                  <td className="px-4 py-3">
+                                    <span
+                                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium capitalize ${
+                                        u.role === 'superuser'
+                                          ? 'bg-amber-950/60 text-amber-200 border border-amber-700/40'
+                                          : u.role === 'staff'
+                                          ? 'bg-sky-950/60 text-sky-200 border border-sky-700/40'
+                                          : 'bg-[#27272c] text-[#e4e4e7] border border-[#38383f]'
+                                      }`}
+                                    >
+                                      {u.role === 'staff' && u.rightsProfileName
+                                        ? `Staff · ${u.rightsProfileName}`
+                                        : u.role}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3">
+                                    <span
+                                      className={
+                                        u.active ? 'text-emerald-400 font-medium' : 'text-rose-400 font-medium'
+                                      }
+                                    >
+                                      {u.active ? 'Active' : 'Suspended'}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-3 text-right font-mono tabular-nums text-white">
+                                    {u.orderCount}
+                                  </td>
+                                  <td className="px-4 py-3 text-right font-mono text-[11px] text-[#9a9aa0]">
+                                    {new Date(u.createdAt).toLocaleDateString()}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {isSuperuser && staffError && (
                   <div className="p-3 bg-rose-950/50 border border-rose-700/50 rounded-xl text-rose-200 text-xs flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
                     <span>{staffError}</span>
                   </div>
                 )}
 
-                {staffNotice && (
+                {isSuperuser && staffNotice && (
                   <div className="p-3 bg-[#1d281f] border border-emerald-700/40 rounded-xl text-emerald-200 text-xs flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
                     <span>{staffNotice}</span>
@@ -5073,7 +5676,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 )}
 
                 {/* Reusable Rights Profiles */}
-                {(staffSubView === 'profiles' || staffSubView === 'directory') && (
+                {isSuperuser && (staffSubView === 'profiles' || staffSubView === 'directory') && (
                   <div className={`${panelCardClass} p-5 space-y-4`}>
                     <div className="flex items-center justify-between">
                       <h3 className="text-sm font-semibold text-white">
@@ -5210,7 +5813,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 )}
 
                 {/* Provision New Staff Form */}
-                {(staffSubView === 'create' || staffSubView === 'directory') && (
+                {isSuperuser && (staffSubView === 'create' || staffSubView === 'directory') && (
                   <form
                     onSubmit={handleCreateStaffSubmit}
                     className={`${panelCardClass} p-5 space-y-4 text-xs`}
@@ -5353,7 +5956,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                 )}
 
                 {/* Staff List */}
-                <div className={`${panelCardClass} overflow-hidden`}>
+                {isSuperuser && staffSubView !== 'users' && (
+                  <div className={`${panelCardClass} overflow-hidden`}>
                   <div className="px-5 py-3.5 border-b border-[#2a2a2f]">
                     <h3 className="text-sm font-semibold text-white">
                       Authorized staff accounts ({staffList.length})
@@ -5607,7 +6211,8 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       })}
                     </div>
                   )}
-                </div>
+                  </div>
+                )}
               </div>
             )}
           </div>

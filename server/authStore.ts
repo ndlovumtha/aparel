@@ -59,9 +59,11 @@ import {
   dbListCreatedProducts,
   dbListCustomRightsProfiles,
   dbListDeletedProductIds,
+  dbListAllUsers,
   dbListOrders,
   dbListOrdersForUser,
   dbListStaffUsers,
+  type RegisteredUserSummaryRow,
   dbListStockAlarms,
   dbListSyncLogs,
   dbMarkProductDeleted,
@@ -132,6 +134,8 @@ export interface ProductVariantPatch {
   stockCeiling?: number;
   price?: number;
   compareAtPrice?: number;
+  image?: string;
+  detailImage?: string;
 }
 
 export interface PersistedOrderEntry {
@@ -621,6 +625,10 @@ function toStaffSummary(u: StoredUserRecord): StaffMemberSummary {
 
 export function listStaffAccounts(): StaffMemberSummary[] {
   return dbListStaffUsers().map(toStaffSummary);
+}
+
+export function listAllRegisteredAccounts(): RegisteredUserSummaryRow[] {
+  return dbListAllUsers();
 }
 
 export function createStaffAccount(
@@ -1207,6 +1215,31 @@ export function createProductOnServer(
   });
 }
 
+function sanitizeProductImageUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > 500) {
+    throw new HttpError(400, 'Product image URL is too long.');
+  }
+  if (
+    trimmed.startsWith('/api/uploads/') ||
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/src/assets/')
+  ) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+  } catch {
+    // Fall through to error
+  }
+  throw new HttpError(400, 'Invalid product image URL. Use an uploaded photo or an https:// link.');
+}
+
 export function updateProductVariantsOnServer(
   productId: string,
   baseProduct: Product | undefined,
@@ -1220,6 +1253,8 @@ export function updateProductVariantsOnServer(
       throw new HttpError(400, 'Product category must be at least 2 characters.');
     }
   }
+  const safeImage = sanitizeProductImageUrl(updates.image);
+  const safeDetailImage = sanitizeProductImageUrl(updates.detailImage);
 
   runInTransaction(() => {
     const existingCreated = dbGetCreatedProductById(productId);
@@ -1250,6 +1285,8 @@ export function updateProductVariantsOnServer(
           stockCeiling: ceiling,
           price: updates.price ?? existingCreated.price,
           compareAtPrice: updates.compareAtPrice ?? existingCreated.compareAtPrice,
+          image: safeImage ?? existingCreated.image,
+          detailImage: safeDetailImage ?? existingCreated.detailImage,
         },
         false
       );
@@ -1264,6 +1301,8 @@ export function updateProductVariantsOnServer(
         stockBySize,
         stockFloor: floor,
         stockCeiling: ceiling,
+        ...(safeImage !== undefined ? { image: safeImage } : {}),
+        ...(safeDetailImage !== undefined ? { detailImage: safeDetailImage } : {}),
       });
     }
 

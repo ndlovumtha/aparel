@@ -25,6 +25,7 @@ import type {
 } from './authStore.ts';
 
 import {
+  clearRuntimeMysqlConnectionString,
   connectMysqlPool,
   enqueueMysqlOps,
   enqueueMysqlStatement,
@@ -34,6 +35,7 @@ import {
   MYSQL_SYNC_TABLES,
   readAllTablesFromMysql,
   replaceAllTablesInMysql,
+  saveRuntimeMysqlConnectionString,
   testMysqlConnection,
   withMysqlHydrationSuspended,
   type MysqlQueryOp,
@@ -1376,6 +1378,68 @@ export function dbListStaffUsers(): StoredUserRecord[] {
   return rows.map(mapUserRow);
 }
 
+export interface RegisteredUserSummaryRow {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  role: 'superuser' | 'staff' | 'customer';
+  active: boolean;
+  createdAt: string;
+  rightsProfileName?: string;
+  orderCount: number;
+}
+
+export function dbListAllUsers(): RegisteredUserSummaryRow[] {
+  const db = getDb();
+  const orderCountRows = db
+    .prepare('SELECT user_id, COUNT(*) AS cnt FROM orders GROUP BY user_id')
+    .all() as Array<{ user_id: string; cnt: number }>;
+  const orderCountMap = new Map<string, number>();
+  for (const r of orderCountRows) {
+    orderCountMap.set(String(r.user_id), Number(r.cnt) || 0);
+  }
+
+  const superRows = db
+    .prepare(
+      'SELECT id, username, email, full_name, role, active, created_at FROM superuser_accounts ORDER BY created_at DESC'
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const userRows = db
+    .prepare(
+      'SELECT id, username, email, full_name, role, active, created_at, rights_profile_name FROM users ORDER BY created_at DESC'
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const combined: RegisteredUserSummaryRow[] = [
+    ...superRows.map((row) => ({
+      id: String(row.id),
+      username: String(row.username),
+      email: String(row.email),
+      fullName: String(row.full_name),
+      role: 'superuser' as const,
+      active: Number(row.active) === 1,
+      createdAt: String(row.created_at),
+      orderCount: orderCountMap.get(String(row.id)) ?? 0,
+    })),
+    ...userRows.map((row) => ({
+      id: String(row.id),
+      username: String(row.username),
+      email: String(row.email),
+      fullName: String(row.full_name),
+      role: (row.role === 'staff' ? 'staff' : 'customer') as 'staff' | 'customer',
+      active: Number(row.active) === 1,
+      createdAt: String(row.created_at),
+      rightsProfileName: row.rights_profile_name ? String(row.rights_profile_name) : undefined,
+      orderCount: orderCountMap.get(String(row.id)) ?? 0,
+    })),
+  ];
+
+  combined.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return combined;
+}
+
 export function dbListCustomRightsProfiles(): RightsProfileDefinition[] {
   const rows = getDb()
     .prepare('SELECT * FROM rights_profiles ORDER BY created_at ASC')
@@ -1888,6 +1952,48 @@ export async function dbTestMysqlConnection(): Promise<{
   mysql: MysqlStatusSummary;
 }> {
   return testMysqlConnection();
+}
+
+export async function dbSaveAndConnectMysqlUrl(rawUrl: string): Promise<{
+  ok: boolean;
+  message: string;
+  mysql: MysqlStatusSummary;
+}> {
+  const cfg = saveRuntimeMysqlConnectionString(rawUrl);
+  const activePool = await connectMysqlPool(true);
+  if (!activePool) {
+    const status = getMysqlStatus();
+    return {
+      ok: false,
+      message:
+        status.lastError ||
+        `Saved connection link for ${cfg.host}:${cfg.port}/${cfg.database}, but connection failed.`,
+      mysql: status,
+    };
+  }
+  const status = getMysqlStatus();
+  return {
+    ok: true,
+    message: `Connected & saved MySQL link (${cfg.host}:${cfg.port}/${cfg.database}).`,
+    mysql: status,
+  };
+}
+
+export async function dbClearSavedMysqlUrl(): Promise<{
+  ok: boolean;
+  message: string;
+  mysql: MysqlStatusSummary;
+}> {
+  clearRuntimeMysqlConnectionString();
+  const activePool = await connectMysqlPool(true);
+  const status = getMysqlStatus();
+  return {
+    ok: Boolean(activePool) || !status.configured,
+    message: status.configured
+      ? `Cleared saved link. Reverted to environment variables (${status.host}/${status.database}).`
+      : 'Cleared saved MySQL connection link.',
+    mysql: status,
+  };
 }
 
 export async function initDatabaseBackend(): Promise<void> {

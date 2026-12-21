@@ -519,6 +519,8 @@ export async function updateProductVariantsAndStockInFirestore(
     stockBySize?: Partial<Record<GarmentSize, number>>;
     stockFloor?: number;
     stockCeiling?: number;
+    image?: string;
+    detailImage?: string;
   }
 ): Promise<void> {
   const path = `products/${product.id}`;
@@ -554,6 +556,8 @@ export async function updateProductVariantsAndStockInFirestore(
       inStock: nextTotal > 0,
       stockFloor: nextFloor,
       stockCeiling: nextCeiling,
+      ...(updates.image ? { image: updates.image } : {}),
+      ...(updates.detailImage ? { detailImage: updates.detailImage } : {}),
       updatedAt: serverTimestamp(),
     });
 

@@ -275,6 +275,22 @@ async function wooRequest<T>(
     });
   };
 
+  const formatWooNetworkError = (err: unknown, host: string): string => {
+    const raw = err instanceof Error ? err.message : String(err || 'Unable to reach WooCommerce store.');
+    const lower = raw.toLowerCase();
+    const isTimeout =
+      (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+      lower.includes('timeout') ||
+      lower.includes('aborted');
+    if (isTimeout) {
+      return `Connection to ${host} timed out after 15s. GoDaddy / cPanel firewalls (or Wordfence / Imunify360) may be blocking outbound requests from this cloud server IP — test from your live host or allowlist cloud/API access to /wp-json/wc/v3/.`;
+    }
+    if (lower.includes('enotfound') || lower.includes('getaddrinfo')) {
+      return `Could not resolve hostname ${host}. Check the WooCommerce Store URL DNS setting.`;
+    }
+    return raw.slice(0, 260);
+  };
+
   let resp: Response;
   try {
     resp = await doFetch(baseUrl, true);
@@ -285,8 +301,26 @@ async function wooRequest<T>(
       urlWithQuery.searchParams.set('consumer_secret', creds.consumerSecret);
       resp = await doFetch(urlWithQuery.toString(), false);
     }
+    // Fallback for WordPress sites using Plain permalinks (where /wp-json/ returns 404)
+    if (resp.status === 404) {
+      const restRouteUrl = new URL(`${creds.apiBase}/`);
+      const qIdx = cleanPath.indexOf('?');
+      const routeOnly = qIdx >= 0 ? cleanPath.slice(0, qIdx) : cleanPath;
+      restRouteUrl.searchParams.set('rest_route', `/wc/v3${routeOnly}`);
+      if (qIdx >= 0) {
+        const extraParams = new URLSearchParams(cleanPath.slice(qIdx + 1));
+        extraParams.forEach((v, k) => restRouteUrl.searchParams.set(k, v));
+      }
+      let fallbackResp = await doFetch(restRouteUrl.toString(), true);
+      if (fallbackResp.status === 401 || fallbackResp.status === 403) {
+        restRouteUrl.searchParams.set('consumer_key', creds.consumerKey);
+        restRouteUrl.searchParams.set('consumer_secret', creds.consumerSecret);
+        fallbackResp = await doFetch(restRouteUrl.toString(), false);
+      }
+      resp = fallbackResp;
+    }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to reach WooCommerce store.';
+    const msg = formatWooNetworkError(err, creds.host);
     updateWooSyncState({ lastError: msg });
     throw new HttpError(502, `WooCommerce connection failed: ${msg}`);
   }
@@ -308,6 +342,8 @@ async function wooRequest<T>(
       'message' in parsedJson &&
       typeof (parsedJson as { message?: unknown }).message === 'string'
         ? (parsedJson as { message: string }).message
+        : resp.status === 403 && rawText.includes('<html')
+        ? `WooCommerce host (${creds.host}) returned an HTML security/bot challenge (HTTP 403). Allowlist /wp-json/wc/v3/ in your firewall or CDN.`
         : `WooCommerce REST API returned HTTP ${resp.status}`;
     const safeMsg = wooMsg.slice(0, 260);
     updateWooSyncState({ lastError: safeMsg });
@@ -318,7 +354,7 @@ async function wooRequest<T>(
 }
 
 async function wooPublicStoreRequest<T>(endpointPath: string): Promise<T> {
-  const { apiBase } = getWooStoreBase();
+  const { apiBase, host } = getWooStoreBase();
   const cleanPath = endpointPath.startsWith('/') ? endpointPath : `/${endpointPath}`;
   const targetUrl = `${apiBase}/wp-json/wc/store/v1${cleanPath}`;
 
@@ -333,7 +369,14 @@ async function wooPublicStoreRequest<T>(endpointPath: string): Promise<T> {
       signal: AbortSignal.timeout(15000),
     });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Unable to reach WooCommerce public Store API.';
+    const raw = err instanceof Error ? err.message : 'Unable to reach WooCommerce public Store API.';
+    const isTimeout =
+      (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+      raw.toLowerCase().includes('timeout') ||
+      raw.toLowerCase().includes('aborted');
+    const msg = isTimeout
+      ? `Connection to ${host} timed out after 15s (firewall or hosting block on port 443).`
+      : raw.slice(0, 260);
     throw new HttpError(502, `WooCommerce public API failed: ${msg}`);
   }
 

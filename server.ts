@@ -6,14 +6,15 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response } from 'express';
 import { registerApiRoutes } from './server/routes.ts';
-import { initDatabaseBackend } from './server/database.ts';
+import { getDb, initDatabaseBackend } from './server/database.ts';
 import { closeMysqlPool } from './server/mysqlSync.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
-  await initDatabaseBackend();
+  // Initialize local SQLite cache synchronously so routes and port 3000 bind immediately
+  getDb();
 
   const app = express();
   const httpServer = http.createServer(app);
@@ -64,6 +65,10 @@ async function startServer() {
 
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Server listening on port ${port}`);
+    // Connect/hydrate remote MySQL asynchronously without blocking HTTP readiness
+    void initDatabaseBackend().catch((err) => {
+      console.error('Background MySQL initialization failed:', err);
+    });
   });
 }
 
