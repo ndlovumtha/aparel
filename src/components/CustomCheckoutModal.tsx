@@ -38,7 +38,12 @@ import {
   Globe,
   ExternalLink,
   RefreshCw,
+  Download,
 } from 'lucide-react';
+import {
+  buildInvoiceFromConfirmedOrder,
+  downloadSalesOrderInvoicePdf,
+} from '../utils/invoicePdf';
 
 interface CustomCheckoutModalProps {
   isOpen: boolean;
@@ -78,6 +83,7 @@ export const CustomCheckoutModal: React.FC<CustomCheckoutModalProps> = ({
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [confirmedOrder, setConfirmedOrder] = useState<ConfirmedOrder | null>(null);
+  const [isDownloadingInvoice, setIsDownloadingInvoice] = useState(false);
 
   // Paynow state
   const [paynowConfigured, setPaynowConfigured] = useState<boolean | null>(null);
@@ -1220,7 +1226,7 @@ export const CustomCheckoutModal: React.FC<CustomCheckoutModalProps> = ({
                   Order #{confirmedOrder.orderNumber}
                 </h3>
                 <p className="text-xs text-slate-500 font-mono mt-1">
-                  Order Reference: {confirmedOrder.orderRef}
+                  Invoice #{confirmedOrder.invoiceNumber || `INV-${confirmedOrder.orderNumber.replace(/^OF-/i, '')}`} · Order Ref: {confirmedOrder.orderRef}
                 </p>
               </div>
 
@@ -1296,6 +1302,26 @@ export const CustomCheckoutModal: React.FC<CustomCheckoutModalProps> = ({
                     <span>Track Live Shipment</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={isDownloadingInvoice}
+                  onClick={async () => {
+                    setIsDownloadingInvoice(true);
+                    try {
+                      await downloadSalesOrderInvoicePdf(
+                        buildInvoiceFromConfirmedOrder(confirmedOrder, commerceConfig)
+                      );
+                    } catch (err) {
+                      console.error('Invoice PDF download failed:', err);
+                    } finally {
+                      setIsDownloadingInvoice(false);
+                    }
+                  }}
+                  className="px-5 py-2.5 bg-[#0B1B3B] hover:bg-[#132954] disabled:opacity-60 text-white rounded-lg text-xs font-mono uppercase tracking-wider flex items-center gap-2 transition-colors shadow-sm cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isDownloadingInvoice ? 'Generating PDF...' : 'Download Invoice (PDF)'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}

@@ -15,6 +15,7 @@ import {
   type Product,
   type ProductCategory,
   type RightsProfileDefinition,
+  type SalesInvoiceRecord,
   type SessionAccount,
   type ShipmentStatus,
   type ShipmentTrackingRecord,
@@ -41,6 +42,7 @@ import {
   dbGetCommerceConfig,
   dbGetCreatedProductById,
   dbGetCustomerProfile,
+  dbGetInvoiceByOrderNumber,
   dbGetOrderEntry,
   dbGetPaynowConfig,
   dbGetPaynowTx,
@@ -59,6 +61,7 @@ import {
   dbListCreatedProducts,
   dbListCustomRightsProfiles,
   dbListDeletedProductIds,
+  dbListAllUserRecords,
   dbListAllUsers,
   dbListOrders,
   dbListOrdersForUser,
@@ -71,6 +74,7 @@ import {
   dbSaveCreatedProduct,
   dbSaveCustomerProfile,
   dbSaveCustomRightsProfile,
+  dbSaveInvoice,
   dbSaveOrderEntry,
   dbSavePaynowConfig,
   dbSavePaynowTx,
@@ -80,6 +84,7 @@ import {
   dbSaveWooSyncState,
   dbUnlinkWooProduct,
   dbUnmarkProductDeleted,
+  dbUpdateInvoiceStatus,
   getDb,
   runInTransaction,
 } from './database.ts';
@@ -248,6 +253,255 @@ export function getBootstrapStatus(): {
     needsSuperuserClaim: !envConfigured && !superuser,
     suggestedUsername: getConfiguredSuperuserUsername(),
     envConfigured,
+  };
+}
+
+export interface AuthSuperuserBackup {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  passwordHash: string;
+  salt: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface AuthUserBackup {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  role: 'staff' | 'customer';
+  passwordHash: string;
+  salt: string;
+  active: boolean;
+  createdAt: string;
+  createdBy?: string;
+  permissions?: StaffPermission[];
+  rightsProfileName?: string;
+}
+
+export interface RightsProfileBackup {
+  id: string;
+  name: string;
+  description: string;
+  permissions: StaffPermission[];
+}
+
+export interface AuthVaultSnapshot {
+  superuser: AuthSuperuserBackup | null;
+  users: AuthUserBackup[];
+  rightsProfiles: RightsProfileBackup[];
+}
+
+const VAULT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const VAULT_USERNAME_RE = /^[a-z0-9._-]{3,32}$/;
+const VAULT_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const VAULT_HASH_RE = /^[a-f0-9]{64,256}$/i;
+const VAULT_SALT_RE = /^[a-f0-9]{16,128}$/i;
+
+export function exportAuthVaultSnapshot(): AuthVaultSnapshot {
+  const superuser = dbGetSuperuser();
+  const users = dbListAllUserRecords();
+  const rightsProfiles = dbListCustomRightsProfiles();
+
+  return {
+    superuser: superuser
+      ? {
+          id: superuser.id,
+          username: superuser.username,
+          email: superuser.email,
+          fullName: superuser.fullName,
+          passwordHash: superuser.passwordHash,
+          salt: superuser.salt,
+          active: superuser.active,
+          createdAt: superuser.createdAt,
+        }
+      : null,
+    users: users.slice(0, 500).map((u) => ({
+      id: u.id,
+      username: u.username,
+      email: u.email,
+      fullName: u.fullName,
+      role: u.role === 'staff' ? 'staff' : 'customer',
+      passwordHash: u.passwordHash,
+      salt: u.salt,
+      active: u.active,
+      createdAt: u.createdAt,
+      ...(u.createdBy ? { createdBy: u.createdBy } : {}),
+      ...(u.role === 'staff' ? { permissions: normalizeStaffPermissions(u.permissions) } : {}),
+      ...(u.rightsProfileName ? { rightsProfileName: u.rightsProfileName } : {}),
+    })),
+    rightsProfiles: rightsProfiles.slice(0, 100).map((p) => ({
+      id: p.id,
+      name: p.name,
+      description: p.description,
+      permissions: normalizeStaffPermissions(p.permissions),
+    })),
+  };
+}
+
+export function restoreAuthVaultSnapshot(payload: unknown): {
+  restoredSuperuser: boolean;
+  restoredUsers: number;
+  restoredProfiles: number;
+  bootstrapStatus: ReturnType<typeof getBootstrapStatus>;
+} {
+  const input = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+  let restoredSuperuser = false;
+  let restoredUsers = 0;
+  let restoredProfiles = 0;
+
+  runInTransaction(() => {
+    if (
+      input.superuser &&
+      typeof input.superuser === 'object' &&
+      !isEnvSuperuserConfigured() &&
+      !dbGetSuperuser()
+    ) {
+      const s = input.superuser as Record<string, unknown>;
+      const id = String(s.id ?? '').trim();
+      const username = String(s.username ?? '').trim().toLowerCase();
+      const email = String(s.email ?? '').trim().toLowerCase();
+      const fullName = String(s.fullName ?? '').trim().slice(0, 80);
+      const passwordHash = String(s.passwordHash ?? '').trim();
+      const salt = String(s.salt ?? '').trim();
+      const active = typeof s.active === 'boolean' ? s.active : true;
+      const createdAt = String(s.createdAt ?? '').trim().slice(0, 64) || new Date().toISOString();
+
+      if (
+        VAULT_ID_RE.test(id) &&
+        VAULT_USERNAME_RE.test(username) &&
+        VAULT_EMAIL_RE.test(email) &&
+        email.length <= 160 &&
+        fullName.length >= 1 &&
+        VAULT_HASH_RE.test(passwordHash) &&
+        VAULT_SALT_RE.test(salt)
+      ) {
+        dbSaveSuperuser({
+          id,
+          username,
+          email,
+          fullName,
+          role: 'superuser',
+          passwordHash,
+          salt,
+          active,
+          createdAt,
+        });
+        restoredSuperuser = true;
+      }
+    }
+
+    if (Array.isArray(input.rightsProfiles)) {
+      const existingProfiles = dbListCustomRightsProfiles();
+      const existingIds = new Set(existingProfiles.map((p) => p.id));
+      const existingNames = new Set([
+        ...DEFAULT_RIGHTS_PROFILES.map((p) => p.name.toLowerCase()),
+        ...existingProfiles.map((p) => p.name.toLowerCase()),
+      ]);
+
+      for (const raw of input.rightsProfiles.slice(0, 100)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const p = raw as Record<string, unknown>;
+        const id = String(p.id ?? '').trim();
+        const name = String(p.name ?? '').trim().slice(0, 64);
+        const description = String(p.description ?? '').trim().slice(0, 180);
+        const permissions = normalizeStaffPermissions(p.permissions);
+        if (
+          !VAULT_ID_RE.test(id) ||
+          name.length < 2 ||
+          permissions.length === 0 ||
+          existingIds.has(id) ||
+          existingNames.has(name.toLowerCase())
+        ) {
+          continue;
+        }
+        dbSaveCustomRightsProfile({
+          id,
+          name,
+          description: description || `Custom employee rights profile (${permissions.length} assigned rights).`,
+          permissions,
+          builtIn: false,
+        });
+        existingIds.add(id);
+        existingNames.add(name.toLowerCase());
+        restoredProfiles += 1;
+      }
+    }
+
+    if (Array.isArray(input.users)) {
+      for (const raw of input.users.slice(0, 500)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const u = raw as Record<string, unknown>;
+        const id = String(u.id ?? '').trim();
+        const username = String(u.username ?? '').trim().toLowerCase();
+        const email = String(u.email ?? '').trim().toLowerCase();
+        const fullName = String(u.fullName ?? '').trim().slice(0, 80);
+        const role: 'staff' | 'customer' = u.role === 'staff' ? 'staff' : 'customer';
+        const passwordHash = String(u.passwordHash ?? '').trim();
+        const salt = String(u.salt ?? '').trim();
+        const active = typeof u.active === 'boolean' ? u.active : true;
+        const createdAt = String(u.createdAt ?? '').trim().slice(0, 64) || new Date().toISOString();
+        const createdBy =
+          typeof u.createdBy === 'string' && u.createdBy.trim()
+            ? u.createdBy.trim().slice(0, 64)
+            : undefined;
+        const rightsProfileName =
+          typeof u.rightsProfileName === 'string' && u.rightsProfileName.trim()
+            ? u.rightsProfileName.trim().slice(0, 64)
+            : undefined;
+        const permissions =
+          role === 'staff' ? normalizeStaffPermissions(u.permissions) : undefined;
+
+        if (
+          !VAULT_ID_RE.test(id) ||
+          !VAULT_USERNAME_RE.test(username) ||
+          !VAULT_EMAIL_RE.test(email) ||
+          email.length > 160 ||
+          fullName.length < 1 ||
+          !VAULT_HASH_RE.test(passwordHash) ||
+          !VAULT_SALT_RE.test(salt)
+        ) {
+          continue;
+        }
+        if (dbGetUserById(id) || dbHasUsernameOrEmail(username, email)) {
+          continue;
+        }
+
+        dbSaveUser({
+          id,
+          username,
+          email,
+          fullName,
+          role,
+          passwordHash,
+          salt,
+          active,
+          createdAt,
+          ...(createdBy ? { createdBy } : {}),
+          ...(permissions ? { permissions } : {}),
+          ...(rightsProfileName ? { rightsProfileName } : {}),
+        });
+        restoredUsers += 1;
+      }
+    }
+
+    if (restoredSuperuser || restoredUsers > 0 || restoredProfiles > 0) {
+      dbAppendSyncLog(
+        'AUTH_VAULT_RESTORED',
+        `Owner restored ${restoredSuperuser ? 'superuser + ' : ''}${restoredUsers} account(s) and ${restoredProfiles} rights profile(s) from Cloud Firestore.`,
+        'success'
+      );
+    }
+  });
+
+  return {
+    restoredSuperuser,
+    restoredUsers,
+    restoredProfiles,
+    bootstrapStatus: getBootstrapStatus(),
   };
 }
 
@@ -1885,6 +2139,49 @@ export function createOrderOnServer(params: {
 
     dbSaveOrderEntry({ order: orderRecord, shipping: shippingInfo, tracking });
 
+    const invoiceNumber = `INV-${orderNum.replace(/^OF-/i, '')}`;
+    const nowMillis = Date.now();
+    const invoiceRecord: SalesInvoiceRecord = {
+      invoiceNumber,
+      orderNumber: orderNum,
+      userId: user.id,
+      orderRef,
+      issueDate: orderDate,
+      storeName: cfg.storeName || 'Offside Apparell',
+      currency: cfg.currency || 'USD',
+      customerName:
+        `${shippingInfo.firstName} ${shippingInfo.lastName}`.trim() || user.fullName || 'Customer',
+      destination: `${shippingInfo.city}, ${shippingInfo.country}`.slice(0, 120),
+      items: cleanItems.map((it) => ({
+        title: it.title,
+        size: it.size,
+        color: it.color,
+        quantity: it.quantity,
+        unitPrice: it.price,
+        lineTotal: it.price * it.quantity,
+      })),
+      shippingMethod: orderRecord.shippingMethod,
+      paymentMethod: orderRecord.paymentMethod,
+      ...(orderRecord.discountCode ? { discountCode: orderRecord.discountCode } : {}),
+      ...(typeof orderRecord.discountPercentage === 'number'
+        ? { discountPercentage: orderRecord.discountPercentage }
+        : {}),
+      taxRatePercent: cfg.taxRatePercent,
+      subtotal,
+      discountAmount,
+      shippingAmount,
+      taxAmount,
+      total,
+      estimatedDelivery,
+      paymentStatus: 'PAID',
+      orderStatus: 'Confirmed',
+      dispatchCourier: courier,
+      trackingNumber,
+      createdAtMillis: nowMillis,
+      updatedAtMillis: nowMillis,
+    };
+    dbSaveInvoice(invoiceRecord);
+
     // Save/update customer delivery profile for faster future checkouts
     if (
       shippingInfo.email &&
@@ -1909,12 +2206,13 @@ export function createOrderOnServer(params: {
 
     dbAppendSyncLog(
       'CUSTOMER_ORDER_CREATED',
-      `Order ${orderNum} ($${total}) placed by @${user.username}${shouldDeduct ? ' with per-size stock reserved' : ''}.`,
+      `Order ${orderNum} / Invoice ${invoiceNumber} ($${total}) placed by @${user.username}${shouldDeduct ? ' with per-size stock reserved' : ''}.`,
       'success'
     );
 
     return {
       orderNumber: orderNum,
+      invoiceNumber,
       orderRef,
       date: orderDate,
       items,
@@ -1931,6 +2229,73 @@ export function createOrderOnServer(params: {
       stockDeducted: shouldDeduct,
     };
   });
+}
+
+export function getOrderInvoiceOnServer(
+  orderNumber: string,
+  requester: SessionAccount
+): { invoice: SalesInvoiceRecord; shipping: OrderPrivateShippingInfo } {
+  const clean = orderNumber.trim().toUpperCase();
+  const entry = dbGetOrderEntry(clean);
+  if (!entry) {
+    throw new HttpError(404, `Order ${clean} not found.`);
+  }
+  const canViewAll =
+    requester.role === 'superuser' ||
+    (requester.role === 'staff' &&
+      Array.isArray(requester.permissions) &&
+      (requester.permissions.includes('view_dispatch_orders') ||
+        requester.permissions.includes('execute_order_dispatch')));
+  if (!canViewAll && entry.order.userId !== requester.id) {
+    throw new HttpError(403, 'You do not have permission to access this invoice.');
+  }
+
+  let invoice = dbGetInvoiceByOrderNumber(clean);
+  if (!invoice) {
+    const cfg = dbGetCommerceConfig();
+    const nowMillis = Date.now();
+    invoice = {
+      invoiceNumber: `INV-${entry.order.orderNumber.replace(/^OF-/i, '')}`,
+      orderNumber: entry.order.orderNumber,
+      userId: entry.order.userId,
+      orderRef: entry.order.orderRef,
+      issueDate: entry.order.date,
+      storeName: cfg.storeName || 'Offside Apparell',
+      currency: cfg.currency || 'USD',
+      customerName:
+        `${entry.shipping.firstName} ${entry.shipping.lastName}`.trim() || 'Customer',
+      destination: `${entry.shipping.city}, ${entry.shipping.country}`.slice(0, 120),
+      items: entry.order.items.map((it) => ({
+        title: it.title,
+        size: it.size,
+        color: it.color,
+        quantity: it.quantity,
+        unitPrice: it.price,
+        lineTotal: it.price * it.quantity,
+      })),
+      shippingMethod: entry.order.shippingMethod,
+      paymentMethod: entry.order.paymentMethod,
+      ...(entry.order.discountCode ? { discountCode: entry.order.discountCode } : {}),
+      ...(typeof entry.order.discountPercentage === 'number'
+        ? { discountPercentage: entry.order.discountPercentage }
+        : {}),
+      taxRatePercent: cfg.taxRatePercent,
+      subtotal: entry.order.subtotal,
+      discountAmount: entry.order.discountAmount,
+      shippingAmount: entry.order.shippingAmount,
+      taxAmount: entry.order.taxAmount,
+      total: entry.order.total,
+      estimatedDelivery: entry.order.estimatedDelivery,
+      paymentStatus: 'PAID',
+      orderStatus: entry.order.status,
+      dispatchCourier: entry.order.dispatchCourier,
+      trackingNumber: entry.order.trackingNumber,
+      createdAtMillis: entry.order.createdAtMillis || nowMillis,
+      updatedAtMillis: nowMillis,
+    };
+    dbSaveInvoice(invoice);
+  }
+  return { invoice, shipping: entry.shipping };
 }
 
 export function getOrdersForUser(userId: string): CustomerOrderRecord[] {
@@ -2044,6 +2409,12 @@ export function dispatchOrderOnServer(
     });
 
     dbSaveOrderEntry(found);
+    dbUpdateInvoiceStatus({
+      orderNumber: cleanOrderNum,
+      orderStatus: params.nextStatus,
+      dispatchCourier: found.order.dispatchCourier,
+      trackingNumber: found.order.trackingNumber,
+    });
     dbAppendSyncLog(
       `DISPATCH_${params.nextStatus.toUpperCase().replace(/\s+/g, '_')}`,
       `@${actor.username} updated Order ${cleanOrderNum} to "${params.nextStatus}" (${found.order.dispatchCourier}).`,

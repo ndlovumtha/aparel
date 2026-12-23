@@ -65,9 +65,9 @@ async function startServer() {
 
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Server listening on port ${port}`);
-    // Connect/hydrate remote MySQL asynchronously without blocking HTTP readiness
+    // Initialize server vault/backend asynchronously (Firestore is primary store DB)
     void initDatabaseBackend().catch((err) => {
-      console.error('Background MySQL initialization failed:', err);
+      console.error('Background database initialization failed:', err);
     });
   });
 }

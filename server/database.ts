@@ -8,6 +8,7 @@ import type {
   OrderPrivateShippingInfo,
   Product,
   RightsProfileDefinition,
+  SalesInvoiceRecord,
   ShipmentTrackingRecord,
   StockAlarm,
   StoreCommerceConfig,
@@ -25,6 +26,7 @@ import type {
 } from './authStore.ts';
 
 import {
+  clearMysqlTablesAndRecreateSchema,
   clearRuntimeMysqlConnectionString,
   connectMysqlPool,
   enqueueMysqlOps,
@@ -57,6 +59,7 @@ export interface DatabaseStats {
     productPatches: number;
     deletedProducts: number;
     orders: number;
+    invoices: number;
     stockAlarms: number;
     paynowTransactions: number;
     syncLogs: number;
@@ -336,6 +339,37 @@ function initSchema(db: DatabaseSync): void {
       items_json TEXT NOT NULL,
       checkpoints_json TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS invoices (
+      invoice_number TEXT PRIMARY KEY,
+      order_number TEXT UNIQUE NOT NULL REFERENCES orders(order_number) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      order_ref TEXT NOT NULL,
+      issue_date TEXT NOT NULL,
+      store_name TEXT NOT NULL,
+      currency TEXT NOT NULL,
+      customer_name TEXT NOT NULL,
+      destination TEXT NOT NULL,
+      items_json TEXT NOT NULL,
+      shipping_method TEXT NOT NULL,
+      payment_method TEXT NOT NULL,
+      discount_code TEXT,
+      discount_percentage REAL,
+      tax_rate_percent REAL,
+      subtotal REAL NOT NULL,
+      discount_amount REAL NOT NULL,
+      shipping_amount REAL NOT NULL,
+      tax_amount REAL NOT NULL,
+      total REAL NOT NULL,
+      estimated_delivery TEXT NOT NULL,
+      payment_status TEXT NOT NULL,
+      order_status TEXT NOT NULL,
+      dispatch_courier TEXT,
+      tracking_number TEXT,
+      created_at_millis INTEGER NOT NULL,
+      updated_at_millis INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_invoices_user_id ON invoices(user_id);
 
     CREATE TABLE IF NOT EXISTS commerce_config (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1378,6 +1412,13 @@ export function dbListStaffUsers(): StoredUserRecord[] {
   return rows.map(mapUserRow);
 }
 
+export function dbListAllUserRecords(): StoredUserRecord[] {
+  const rows = getDb()
+    .prepare('SELECT * FROM users ORDER BY created_at ASC')
+    .all() as Record<string, unknown>[];
+  return rows.map(mapUserRow);
+}
+
 export interface RegisteredUserSummaryRow {
   id: string;
   username: string;
@@ -1670,6 +1711,141 @@ export function dbGetOrderEntry(orderNumber: string): PersistedOrderEntry | null
     shipping: mapShippingRow(shipRow),
     tracking: mapTrackingRow(trackRow),
   };
+}
+
+function mapInvoiceRow(row: Record<string, unknown>): SalesInvoiceRecord {
+  const currency: SalesInvoiceRecord['currency'] =
+    row.currency === 'EUR' || row.currency === 'GBP' ? row.currency : 'USD';
+  const paymentStatus: SalesInvoiceRecord['paymentStatus'] =
+    row.payment_status === 'PENDING' || row.payment_status === 'REFUNDED'
+      ? row.payment_status
+      : 'PAID';
+  return {
+    invoiceNumber: String(row.invoice_number),
+    orderNumber: String(row.order_number),
+    userId: String(row.user_id),
+    orderRef: String(row.order_ref),
+    issueDate: String(row.issue_date),
+    storeName: String(row.store_name),
+    currency,
+    customerName: String(row.customer_name),
+    destination: String(row.destination),
+    items: safeJsonParse(row.items_json, []),
+    shippingMethod: row.shipping_method === 'standard' ? 'standard' : 'express',
+    paymentMethod: String(row.payment_method) as SalesInvoiceRecord['paymentMethod'],
+    discountCode: row.discount_code ? String(row.discount_code) : undefined,
+    discountPercentage:
+      row.discount_percentage !== null ? Number(row.discount_percentage) : undefined,
+    taxRatePercent: row.tax_rate_percent !== null ? Number(row.tax_rate_percent) : undefined,
+    subtotal: Number(row.subtotal ?? 0),
+    discountAmount: Number(row.discount_amount ?? 0),
+    shippingAmount: Number(row.shipping_amount ?? 0),
+    taxAmount: Number(row.tax_amount ?? 0),
+    total: Number(row.total ?? 0),
+    estimatedDelivery: String(row.estimated_delivery),
+    paymentStatus,
+    orderStatus: String(row.order_status) as SalesInvoiceRecord['orderStatus'],
+    dispatchCourier: row.dispatch_courier ? String(row.dispatch_courier) : undefined,
+    trackingNumber: row.tracking_number ? String(row.tracking_number) : undefined,
+    createdAtMillis: Number(row.created_at_millis ?? 0),
+    updatedAtMillis: Number(row.updated_at_millis ?? 0),
+  };
+}
+
+export function dbSaveInvoice(invoice: SalesInvoiceRecord): void {
+  const params = [
+    invoice.invoiceNumber,
+    invoice.orderNumber,
+    invoice.userId,
+    invoice.orderRef,
+    invoice.issueDate,
+    invoice.storeName,
+    invoice.currency,
+    invoice.customerName,
+    invoice.destination,
+    JSON.stringify(invoice.items),
+    invoice.shippingMethod,
+    invoice.paymentMethod,
+    invoice.discountCode ?? null,
+    invoice.discountPercentage ?? null,
+    invoice.taxRatePercent ?? null,
+    invoice.subtotal,
+    invoice.discountAmount,
+    invoice.shippingAmount,
+    invoice.taxAmount,
+    invoice.total,
+    invoice.estimatedDelivery,
+    invoice.paymentStatus,
+    invoice.orderStatus,
+    invoice.dispatchCourier ?? null,
+    invoice.trackingNumber ?? null,
+    invoice.createdAtMillis,
+    invoice.updatedAtMillis,
+  ];
+  getDb()
+    .prepare(
+      `INSERT OR REPLACE INTO invoices (
+        invoice_number, order_number, user_id, order_ref, issue_date,
+        store_name, currency, customer_name, destination, items_json,
+        shipping_method, payment_method, discount_code, discount_percentage,
+        tax_rate_percent, subtotal, discount_amount, shipping_amount,
+        tax_amount, total, estimated_delivery, payment_status, order_status,
+        dispatch_courier, tracking_number, created_at_millis, updated_at_millis
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(...params);
+  enqueueMysqlStatement(
+    `REPLACE INTO \`invoices\` (
+      \`invoice_number\`, \`order_number\`, \`user_id\`, \`order_ref\`, \`issue_date\`,
+      \`store_name\`, \`currency\`, \`customer_name\`, \`destination\`, \`items_json\`,
+      \`shipping_method\`, \`payment_method\`, \`discount_code\`, \`discount_percentage\`,
+      \`tax_rate_percent\`, \`subtotal\`, \`discount_amount\`, \`shipping_amount\`,
+      \`tax_amount\`, \`total\`, \`estimated_delivery\`, \`payment_status\`, \`order_status\`,
+      \`dispatch_courier\`, \`tracking_number\`, \`created_at_millis\`, \`updated_at_millis\`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params
+  );
+}
+
+export function dbGetInvoiceByOrderNumber(orderNumber: string): SalesInvoiceRecord | null {
+  const clean = orderNumber.trim().toUpperCase();
+  const row = getDb()
+    .prepare('SELECT * FROM invoices WHERE order_number = ? OR invoice_number = ? LIMIT 1')
+    .get(clean, clean) as Record<string, unknown> | undefined;
+  return row ? mapInvoiceRow(row) : null;
+}
+
+export function dbUpdateInvoiceStatus(params: {
+  orderNumber: string;
+  orderStatus: SalesInvoiceRecord['orderStatus'];
+  dispatchCourier?: string;
+  trackingNumber?: string;
+}): void {
+  const clean = params.orderNumber.trim().toUpperCase();
+  const now = Date.now();
+  getDb()
+    .prepare(
+      `UPDATE invoices
+       SET order_status = ?, dispatch_courier = ?, tracking_number = ?, updated_at_millis = ?
+       WHERE order_number = ?`
+    )
+    .run(
+      params.orderStatus,
+      params.dispatchCourier ?? null,
+      params.trackingNumber ?? null,
+      now,
+      clean
+    );
+  enqueueMysqlStatement(
+    'UPDATE `invoices` SET `order_status` = ?, `dispatch_courier` = ?, `tracking_number` = ?, `updated_at_millis` = ? WHERE `order_number` = ?',
+    [
+      params.orderStatus,
+      params.dispatchCourier ?? null,
+      params.trackingNumber ?? null,
+      now,
+      clean,
+    ]
+  );
 }
 
 // Commerce Config & Sync Logs
@@ -1996,9 +2172,94 @@ export async function dbClearSavedMysqlUrl(): Promise<{
   };
 }
 
+export async function dbResetDatabaseAfresh(options?: {
+  preserveAccounts?: boolean;
+}): Promise<{ stats: DatabaseStats; mysqlReset: boolean }> {
+  const preserveAccounts = options?.preserveAccounts !== false;
+  const db = getDb();
+  const tablesToClear: ReadonlyArray<MysqlSyncTableName> = preserveAccounts
+    ? [
+        'invoices',
+        'order_tracking',
+        'order_shipping',
+        'orders',
+        'paynow_transactions',
+        'stock_alarms',
+        'product_patches',
+        'deleted_products',
+        'products',
+        'promotions',
+        'woo_order_links',
+        'woo_product_links',
+        'sync_logs',
+        'commerce_config',
+        'schema_meta',
+      ]
+    : [...MYSQL_SYNC_TABLES].reverse();
+
+  withMysqlHydrationSuspended(() => {
+    db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+    try {
+      for (const table of tablesToClear) {
+        db.exec(`DELETE FROM "${table}"`);
+      }
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT OR REPLACE INTO schema_meta (key, value, updated_at) VALUES ('migrated_from_json', '0', ?)`
+      ).run(nowIso);
+      db.prepare(
+        `INSERT OR REPLACE INTO schema_meta (key, value, updated_at) VALUES ('reset_afresh_at', ?, ?)`
+      ).run(nowIso, nowIso);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  });
+
+  const defaultCfg = getDefaultCommerceConfig();
+  saveCommerceConfigInternal(db, defaultCfg);
+  appendSyncLogInternal(db, {
+    id: `log-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    event: 'DATABASE_RESET_AFRESH',
+    details: preserveAccounts
+      ? 'Database environment reset afresh (admin/user accounts preserved).'
+      : 'Database environment reset afresh (all tables cleared).',
+    status: 'info',
+  });
+
+  let mysqlReset = false;
+  if (getMysqlStatus().configured) {
+    try {
+      const recreated = await clearMysqlTablesAndRecreateSchema();
+      if (recreated) {
+        await replaceAllTablesInMysql(exportAllRowsSnapshot());
+        mysqlReset = true;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[database] MySQL fresh reset warning: ${msg}`);
+    }
+  }
+
+  return { stats: dbGetStats(), mysqlReset };
+}
+
 export async function initDatabaseBackend(): Promise<void> {
-  // Always ensure local SQLite cache is initialized first
+  // Always ensure local server SQLite cache/vault is initialized first
   getDb();
+
+  // MySQL is the primary relational database unless explicitly opted out via DATABASE_BACKEND=firestore
+  if ((process.env.DATABASE_BACKEND || '').trim().toLowerCase() === 'firestore') {
+    return;
+  }
+
   const activePool = await connectMysqlPool();
   if (!activePool) return;
 
@@ -2009,7 +2270,7 @@ export async function initDatabaseBackend(): Promise<void> {
     if (hasDomainData(remoteSnapshot)) {
       applyRowsSnapshotToLocalSqlite(remoteSnapshot);
       console.log(
-        `[database] Hydrated local cache from cPanel MySQL (${remoteSnapshot.products.length} products, ${remoteSnapshot.orders.length} orders)`
+        `[database] Hydrated local cache from MySQL (${remoteSnapshot.products.length} products, ${remoteSnapshot.orders.length} orders)`
       );
       return;
     }
@@ -2018,7 +2279,7 @@ export async function initDatabaseBackend(): Promise<void> {
     if (hasDomainData(localSnapshot)) {
       await replaceAllTablesInMysql(localSnapshot);
       console.log(
-        `[database] Seeded empty cPanel MySQL database (${localSnapshot.products.length} products, ${localSnapshot.orders.length} orders)`
+        `[database] Seeded empty MySQL database (${localSnapshot.products.length} products, ${localSnapshot.orders.length} orders)`
       );
     }
   } catch (err) {
@@ -2041,10 +2302,10 @@ export function dbGetStats(): DatabaseStats {
   const mysql = getMysqlStatus();
   const engine =
     mysql.configured && mysql.status === 'connected'
-      ? 'MySQL (cPanel) + SQLite cache'
-      : mysql.configured
-      ? `MySQL (${mysql.status}) + SQLite cache`
-      : 'SQLite (WAL)';
+      ? 'MySQL (primary) + SQLite cache'
+      : mysql.configured && mysql.status === 'error'
+        ? 'SQLite cache (MySQL unreachable)'
+        : 'SQLite local vault (MySQL ready)';
 
   return {
     engine,
@@ -2060,6 +2321,7 @@ export function dbGetStats(): DatabaseStats {
       productPatches: countTable('product_patches'),
       deletedProducts: countTable('deleted_products'),
       orders: countTable('orders'),
+      invoices: countTable('invoices'),
       stockAlarms: countTable('stock_alarms'),
       paynowTransactions: countTable('paynow_transactions'),
       syncLogs: countTable('sync_logs'),
@@ -2124,6 +2386,7 @@ export function dbExportMySqlDump(): string {
     'orders',
     'order_shipping',
     'order_tracking',
+    'invoices',
     'paynow_transactions',
     'product_patches',
     'products',

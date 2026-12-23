@@ -778,6 +778,352 @@
         "country",
         "updatedAt"
       ]
+    },
+    "WooCommerceSecretConfig": {
+      "title": "WooCommerceSecretConfig",
+      "description": "Owner-only WooCommerce REST API configuration backed up to restore the server vault after updates.",
+      "type": "object",
+      "properties": {
+        "storeUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 240
+        },
+        "consumerKey": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "consumerSecret": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "webhookSecret": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["storeUrl", "updatedAt"]
+    },
+    "PaynowSecretConfig": {
+      "title": "PaynowSecretConfig",
+      "description": "Owner-only Paynow Zimbabwe credentials backed up to restore the server vault after updates.",
+      "type": "object",
+      "properties": {
+        "integrationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "integrationKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["integrationId", "integrationKey", "updatedAt"]
+    },
+    "AuthSuperuserBackup": {
+      "title": "AuthSuperuserBackup",
+      "description": "Owner-only backup of the superuser account with scrypt password hash and salt (never plaintext).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9._-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 256,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "username", "email", "fullName", "passwordHash", "salt", "active", "createdAt", "updatedAt"]
+    },
+    "AuthUserBackup": {
+      "title": "AuthUserBackup",
+      "description": "Owner-only backup of a staff or customer account with scrypt password hash and salt (never plaintext).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "username": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[a-z0-9._-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "enum": ["staff", "customer"]
+        },
+        "passwordHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 256,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "salt": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]+$"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "permissions": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string"
+          }
+        },
+        "rightsProfileName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "username", "email", "fullName", "role", "passwordHash", "salt", "active", "createdAt", "updatedAt"]
+    },
+    "RightsProfileBackup": {
+      "title": "RightsProfileBackup",
+      "description": "Owner-only backup of custom employee rights profile templates.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "permissions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string"
+          }
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "description", "permissions", "updatedAt"]
+    },
+    "SalesInvoice": {
+      "title": "SalesInvoice",
+      "description": "Persisted sales invoice linked to an order (PII-minimal; full address stays in /orders/{orderId}/private/shipping).",
+      "type": "object",
+      "properties": {
+        "invoiceNumber": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 32,
+          "pattern": "^INV-[0-9A-Z]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^OF-[0-9A-Z]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "orderRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "issueDate": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "storeName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "EUR", "GBP"]
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "destination": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 25,
+          "items": {
+            "type": "object"
+          }
+        },
+        "shippingMethod": {
+          "type": "string",
+          "enum": ["express", "standard"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["card", "offside_vault", "apple_pay", "paynow"]
+        },
+        "discountCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "discountPercentage": {
+          "type": "number"
+        },
+        "taxRatePercent": {
+          "type": "number"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discountAmount": {
+          "type": "number"
+        },
+        "shippingAmount": {
+          "type": "number"
+        },
+        "taxAmount": {
+          "type": "number"
+        },
+        "total": {
+          "type": "number"
+        },
+        "estimatedDelivery": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["PAID", "PENDING", "REFUNDED"]
+        },
+        "orderStatus": {
+          "type": "string",
+          "enum": ["Confirmed", "Preparing Shipment", "Dispatched", "Delivered"]
+        },
+        "dispatchCourier": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "trackingNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "invoiceNumber", "orderNumber", "userId", "orderRef", "issueDate",
+        "storeName", "currency", "customerName", "destination", "items",
+        "shippingMethod", "paymentMethod", "subtotal", "discountAmount",
+        "shippingAmount", "taxAmount", "total", "estimatedDelivery",
+        "paymentStatus", "orderStatus", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -801,6 +1147,10 @@
       "schema": { "$ref": "#/entities/ShipmentTracking" },
       "description": "Order shipment tracking records keyed by order number."
     },
+    "/invoices/{invoiceNumber}": {
+      "schema": { "$ref": "#/entities/SalesInvoice" },
+      "description": "Persisted sales invoice records linked to orders (owner/admin only)."
+    },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Authorized admin role registry."
@@ -808,6 +1158,22 @@
     "/integrations/{integrationId}": {
       "schema": { "$ref": "#/entities/InternalCommerceConfig" },
       "description": "Internal e-commerce storefront configuration (admin-only)."
+    },
+    "/adminSecrets/{secretId}": {
+      "schema": { "$ref": "#/entities/WooCommerceSecretConfig" },
+      "description": "Owner-only integration credentials backup (woocommerce, paynow). Never listable or readable by non-owner users."
+    },
+    "/adminAuthVault/superuser": {
+      "schema": { "$ref": "#/entities/AuthSuperuserBackup" },
+      "description": "Owner-only backup of the superuser account and scrypt password hash."
+    },
+    "/adminAuthVault/directory/users/{userId}": {
+      "schema": { "$ref": "#/entities/AuthUserBackup" },
+      "description": "Owner-only backup of staff and customer accounts with scrypt password hashes."
+    },
+    "/adminAuthVault/directory/rightsProfiles/{profileId}": {
+      "schema": { "$ref": "#/entities/RightsProfileBackup" },
+      "description": "Owner-only backup of custom employee rights profile templates."
     },
     "/syncLogs/{logId}": {
       "schema": { "$ref": "#/entities/SyncLog" },

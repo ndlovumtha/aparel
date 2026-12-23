@@ -21,13 +21,25 @@ import {
   WooCommerceStatus,
   WooCommerceTestResult,
 } from '../types/store';
-import { auth } from '../lib/firebase';
+import {
+  auth,
+  FIRESTORE_PROJECT_ID,
+  FIRESTORE_DATABASE_ID,
+  testConnection,
+} from '../lib/firebase';
 import {
   CustomerOrderRecord,
   OrderPrivateShippingInfo,
+  deleteRightsProfileBackupFromFirestore,
+  deleteStaffBackupFromFirestore,
   getOrderShippingDetailsFromFirestore,
+  getInvoiceByOrderNumberFromFirestore,
+  removeLegacySampleProductsFromFirestoreAsAdmin,
+  savePaynowSecretsInFirestore,
+  saveWooSecretsInFirestore,
   syncServerCatalogToFirestoreAsAdmin,
 } from '../services/firestore';
+import { isVerifiedOwnerUser, runOwnerAuthVaultSync } from '../utils/authVaultSync';
 import {
   fetchStaffList,
   fetchAllRegisteredUsersApi,
@@ -39,6 +51,7 @@ import {
   createRightsProfileApi,
   deleteRightsProfileApi,
   fetchOrderShippingOnServerApi,
+  fetchOrderInvoiceOnServerApi,
   fetchWooCommerceStatusApi,
   testWooCommerceConnectionApi,
   updateWooCommerceSettingsApi,
@@ -53,10 +66,16 @@ import {
   syncMysqlDatabaseApi,
   saveMysqlConnectionStringApi,
   clearMysqlConnectionStringApi,
+  resetServerDatabaseApi,
   type RegisteredUserSummary,
   type ServerDatabaseStats,
   type PublicStoreOverlay,
 } from '../services/authApi';
+import {
+  buildInvoiceFromOrderRecord,
+  buildInvoiceFromPersistedInvoice,
+  downloadSalesOrderInvoicePdf,
+} from '../utils/invoicePdf';
 import {
   DEFAULT_STOCK_CEILING,
   DEFAULT_STOCK_FLOOR,
@@ -402,6 +421,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
     >
   >({});
   const [dispatchingOrderNum, setDispatchingOrderNum] = useState<string | null>(null);
+  const [downloadingInvoiceFor, setDownloadingInvoiceFor] = useState<string | null>(null);
 
   // Internal E-Commerce Engine Configuration state
   const [storeNameDraft, setStoreNameDraft] = useState(commerceConfig.storeName);
@@ -440,22 +460,26 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
   const [paynowIdDraft, setPaynowIdDraft] = useState('');
   const [paynowKeyDraft, setPaynowKeyDraft] = useState('');
 
-  // Database Storage Overview state
+  // Database Storage Overview state (MySQL primary + SQLite server cache)
   const [dbStats, setDbStats] = useState<ServerDatabaseStats | null>(null);
   const [isLoadingDbStats, setIsLoadingDbStats] = useState(false);
   const [isExportingDb, setIsExportingDb] = useState<'db' | 'sql' | null>(null);
-  const [isSyncingMysql, setIsSyncingMysql] = useState<'test' | 'pull' | 'push' | 'save_url' | 'clear_url' | null>(null);
-  const [mysqlInputMode, setMysqlInputMode] = useState<'fields' | 'url'>('fields');
-  const [mysqlHostDraft, setMysqlHostDraft] = useState('localhost');
+  const [dbNotice, setDbNotice] = useState<string | null>(null);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const [mysqlBusyAction, setMysqlBusyAction] = useState<
+    'test' | 'pull' | 'push' | 'flush' | 'save' | 'clear' | 'reset' | null
+  >(null);
+  const [showMysqlForm, setShowMysqlForm] = useState(false);
+  const [mysqlUrlDraft, setMysqlUrlDraft] = useState('');
+  const [mysqlHostDraft, setMysqlHostDraft] = useState('');
   const [mysqlPortDraft, setMysqlPortDraft] = useState('3306');
-  const [mysqlDbNameDraft, setMysqlDbNameDraft] = useState('');
+  const [mysqlDbDraft, setMysqlDbDraft] = useState('');
   const [mysqlUserDraft, setMysqlUserDraft] = useState('');
   const [mysqlPasswordDraft, setMysqlPasswordDraft] = useState('');
-  const [mysqlUrlDraft, setMysqlUrlDraft] = useState('');
-  const [isSyncingFirestoreCatalog, setIsSyncingFirestoreCatalog] = useState(false);
-  const [firestoreSyncNotice, setFirestoreSyncNotice] = useState<string | null>(null);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [preserveAccountsOnReset, setPreserveAccountsOnReset] = useState(true);
 
-  // Keep draft stock rows synced with live Firestore products
+  // Keep draft stock rows synced with live products
   useEffect(() => {
     setStockDrafts((prev) => {
       const next: typeof prev = {};
@@ -828,6 +852,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setStaffNotice(
         `Assigned rights profile "${res.staff.rightsProfileName}" (${res.staff.permissions.length} rights) to @${res.staff.username}.`
       );
+      if (isFirebaseAdmin && isVerifiedOwnerUser(auth.currentUser)) {
+        void runOwnerAuthVaultSync(auth.currentUser).catch(() => undefined);
+      }
     } catch (err: unknown) {
       setStaffError(err instanceof Error ? err.message : 'Failed to save user rights.');
     } finally {
@@ -853,6 +880,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setCustomProfilePerms(['view_stock_alarms']);
       setShowNewProfileBuilder(false);
       setStaffNotice(`Created reusable user rights profile "${res.profile.name}".`);
+      if (isFirebaseAdmin && isVerifiedOwnerUser(auth.currentUser)) {
+        void runOwnerAuthVaultSync(auth.currentUser).catch(() => undefined);
+      }
     } catch (err: unknown) {
       setStaffError(err instanceof Error ? err.message : 'Failed to save rights profile.');
     } finally {
@@ -867,6 +897,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       await deleteRightsProfileApi(authToken, profile.id);
       setRightsProfiles((prev) => prev.filter((p) => p.id !== profile.id));
       setStaffNotice(`Removed custom rights profile "${profile.name}".`);
+      if (isFirebaseAdmin && isVerifiedOwnerUser(auth.currentUser)) {
+        void deleteRightsProfileBackupFromFirestore(profile.id).catch(() => undefined);
+      }
     } catch (err: unknown) {
       setStaffError(err instanceof Error ? err.message : 'Failed to delete profile.');
     }
@@ -895,6 +928,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setStaffNotice(
         `Staff account @${res.staff.username} created with profile "${res.staff.rightsProfileName}" (${res.staff.permissions.length} rights).`
       );
+      if (isFirebaseAdmin && isVerifiedOwnerUser(auth.currentUser)) {
+        void runOwnerAuthVaultSync(auth.currentUser).catch(() => undefined);
+      }
     } catch (err: unknown) {
       setStaffError(err instanceof Error ? err.message : 'Failed to create staff account.');
     } finally {
@@ -911,6 +947,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setStaffNotice(
         `Staff account @${res.staff.username} is now ${res.staff.active ? 'Active' : 'Suspended'}.`
       );
+      if (isFirebaseAdmin && isVerifiedOwnerUser(auth.currentUser)) {
+        void runOwnerAuthVaultSync(auth.currentUser).catch(() => undefined);
+      }
     } catch (err: unknown) {
       setStaffError(err instanceof Error ? err.message : 'Failed to update staff status.');
     }
@@ -925,6 +964,9 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       setConfirmDeleteStaffId(null);
       if (editingRightsStaffId === staffId) setEditingRightsStaffId(null);
       setStaffNotice('Staff account permanently removed.');
+      if (isFirebaseAdmin && isVerifiedOwnerUser(auth.currentUser)) {
+        void deleteStaffBackupFromFirestore(staffId).catch(() => undefined);
+      }
     } catch (err: unknown) {
       setStaffError(err instanceof Error ? err.message : 'Failed to delete staff account.');
     }
@@ -1363,6 +1405,60 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
       });
     } finally {
       setDispatchingOrderNum(null);
+    }
+  };
+
+  const handleDownloadOrderInvoice = async (order: CustomerOrderRecord) => {
+    setDownloadingInvoiceFor(order.orderNumber);
+    try {
+      if (order.source === 'server' && authToken) {
+        const res = await fetchOrderInvoiceOnServerApi(authToken, order.orderNumber);
+        await downloadSalesOrderInvoicePdf(
+          buildInvoiceFromPersistedInvoice(res.invoice, res.shipping)
+        );
+        return;
+      }
+
+      let shipping = shippingByOrder[order.orderNumber] ?? null;
+      if (!shipping) {
+        try {
+          shipping = await getOrderShippingDetailsFromFirestore(order.orderNumber);
+        } catch {
+          shipping = null;
+        }
+      }
+
+      try {
+        const fsInvoice = await getInvoiceByOrderNumberFromFirestore(order.orderNumber);
+        if (fsInvoice) {
+          await downloadSalesOrderInvoicePdf(
+            buildInvoiceFromPersistedInvoice(fsInvoice, shipping)
+          );
+          return;
+        }
+      } catch {
+        // Fallback to server API or order record
+      }
+
+      if (authToken) {
+        try {
+          const res = await fetchOrderInvoiceOnServerApi(authToken, order.orderNumber);
+          await downloadSalesOrderInvoicePdf(
+            buildInvoiceFromPersistedInvoice(res.invoice, res.shipping || shipping)
+          );
+          return;
+        } catch {
+          // Fallback to order record below
+        }
+      }
+
+      await downloadSalesOrderInvoicePdf(
+        buildInvoiceFromOrderRecord(order, shipping, commerceConfig)
+      );
+    } catch (err) {
+      console.error('Invoice PDF download failed:', err);
+    } finally {
+      setDownloadingInvoiceFor(null);
     }
   };
 
@@ -2073,7 +2169,7 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                   </div>
                 </div>
 
-                {/* Relational SQLite & Cloud Firestore Storage Overview */}
+                {/* MySQL Database Environment Overview */}
                 <div className={`${panelCardClass} p-5 space-y-4`}>
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5">
@@ -2082,12 +2178,13 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                       </div>
                       <div>
                         <h3 className="text-sm font-semibold text-white">
-                          Database storage &amp; cloud sync
+                          MySQL Database Environment
                         </h3>
-                        <p className="text-[11px] text-[#9a9aa0]">
-                          {dbStats
-                            ? `${dbStats.engine} · Last write ${new Date(dbStats.lastUpdatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                            : 'Relational SQLite persistence engine + Cloud Firestore'}
+                        <p className="text-[11px] text-[#9a9aa0] font-mono">
+                          {dbStats?.engine || 'SQLite local vault (MySQL ready)'}
+                          {dbStats?.mysql?.configured && dbStats.mysql.host
+                            ? ` · ${dbStats.mysql.host}/${dbStats.mysql.database || ''}`
+                            : ''}
                         </p>
                       </div>
                     </div>
@@ -2098,175 +2195,42 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                         onClick={async () => {
                           const token = await resolveOpsToken();
                           if (!token) return;
-                          setIsSyncingMysql('test');
-                          setFirestoreSyncNotice(null);
+                          setMysqlBusyAction('test');
+                          setDbNotice(null);
+                          setDbError(null);
                           try {
                             const res = await syncMysqlDatabaseApi(token, 'test');
                             setDbStats(res.stats);
-                            setFirestoreSyncNotice(
-                              res.message ||
-                                (res.ok
-                                  ? 'Connected to cPanel MySQL.'
-                                  : 'MySQL connection check failed.')
-                            );
+                            if (res.ok) {
+                              setDbNotice(res.message || 'Connected to MySQL.');
+                            } else {
+                              setDbError(res.message || 'Could not reach MySQL.');
+                              setShowMysqlForm(true);
+                            }
                           } catch (err) {
-                            setFirestoreSyncNotice(
-                              err instanceof Error ? err.message : 'Unable to test MySQL connection.'
-                            );
+                            setDbError(err instanceof Error ? err.message : 'MySQL connection test failed.');
                           } finally {
-                            setIsSyncingMysql(null);
+                            setMysqlBusyAction(null);
                           }
                         }}
-                        disabled={isSyncingMysql !== null}
+                        disabled={mysqlBusyAction !== null}
                         className={secondaryBtnClass}
                       >
                         <RefreshCw
-                          className={`w-3.5 h-3.5 ${isSyncingMysql === 'test' ? 'animate-spin' : ''}`}
+                          className={`w-3.5 h-3.5 ${mysqlBusyAction === 'test' ? 'animate-spin' : ''}`}
                         />
-                        <span>{isSyncingMysql === 'test' ? 'Testing...' : 'Test MySQL'}</span>
+                        <span>{mysqlBusyAction === 'test' ? 'Testing...' : 'Test MySQL'}</span>
                       </button>
-                      {dbStats?.mysql?.configured && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const token = await resolveOpsToken();
-                              if (!token) return;
-                              setIsSyncingMysql('pull');
-                              setFirestoreSyncNotice(null);
-                              try {
-                                const res = await syncMysqlDatabaseApi(token, 'pull');
-                                setDbStats(res.stats);
-                                setFirestoreSyncNotice(
-                                  `Pulled ${res.pulledRows ?? 0} rows from cPanel MySQL (${res.mysql.database || 'database'}).`
-                                );
-                              } catch (err) {
-                                setFirestoreSyncNotice(
-                                  err instanceof Error ? err.message : 'Unable to pull from MySQL.'
-                                );
-                              } finally {
-                                setIsSyncingMysql(null);
-                              }
-                            }}
-                            disabled={isSyncingMysql !== null}
-                            className={secondaryBtnClass}
-                          >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${isSyncingMysql === 'pull' ? 'animate-spin' : ''}`}
-                            />
-                            <span>{isSyncingMysql === 'pull' ? 'Pulling...' : 'Pull MySQL'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const token = await resolveOpsToken();
-                              if (!token) return;
-                              setIsSyncingMysql('push');
-                              setFirestoreSyncNotice(null);
-                              try {
-                                const res = await syncMysqlDatabaseApi(token, 'push');
-                                setDbStats(res.stats);
-                                setFirestoreSyncNotice(
-                                  `Pushed ${res.pushedRows ?? 0} rows to cPanel MySQL (${res.mysql.database || 'database'}).`
-                                );
-                              } catch (err) {
-                                setFirestoreSyncNotice(
-                                  err instanceof Error ? err.message : 'Unable to push to MySQL.'
-                                );
-                              } finally {
-                                setIsSyncingMysql(null);
-                              }
-                            }}
-                            disabled={isSyncingMysql !== null}
-                            className={secondaryBtnClass}
-                          >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${isSyncingMysql === 'push' ? 'animate-spin' : ''}`}
-                            />
-                            <span>{isSyncingMysql === 'push' ? 'Pushing...' : 'Push MySQL'}</span>
-                          </button>
-                        </>
-                      )}
-                      {isFirebaseAdmin && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setIsSyncingFirestoreCatalog(true);
-                            setFirestoreSyncNotice(null);
-                            try {
-                              const synced = await syncServerCatalogToFirestoreAsAdmin(products);
-                              setFirestoreSyncNotice(
-                                synced > 0
-                                  ? `Synced ${synced} catalog SKUs to Cloud Firestore.`
-                                  : 'Cloud Firestore catalog is already up to date.'
-                              );
-                            } catch (err) {
-                              setFirestoreSyncNotice(
-                                err instanceof Error ? err.message : 'Unable to sync catalog to Firestore.'
-                              );
-                            } finally {
-                              setIsSyncingFirestoreCatalog(false);
-                            }
-                          }}
-                          disabled={isSyncingFirestoreCatalog}
-                          className={secondaryBtnClass}
-                        >
-                          <RefreshCw
-                            className={`w-3.5 h-3.5 ${isSyncingFirestoreCatalog ? 'animate-spin' : ''}`}
-                          />
-                          <span>
-                            {isSyncingFirestoreCatalog ? 'Syncing...' : 'Sync catalog to Firestore'}
-                          </span>
-                        </button>
-                      )}
+
                       <button
                         type="button"
-                        onClick={async () => {
-                          const token = await resolveOpsToken();
-                          if (!token) return;
-                          setIsExportingDb('db');
-                          setFirestoreSyncNotice(null);
-                          try {
-                            await downloadDatabaseExportApi(token, 'db');
-                            setFirestoreSyncNotice('Downloaded standalone SQLite database (offside.db).');
-                          } catch (err) {
-                            setFirestoreSyncNotice(
-                              err instanceof Error ? err.message : 'Unable to export SQLite database.'
-                            );
-                          } finally {
-                            setIsExportingDb(null);
-                          }
-                        }}
-                        disabled={isExportingDb !== null}
+                        onClick={() => setShowMysqlForm((prev) => !prev)}
                         className={secondaryBtnClass}
                       >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>{isExportingDb === 'db' ? 'Preparing...' : 'Download .db'}</span>
+                        <Link2 className="w-3.5 h-3.5" />
+                        <span>{showMysqlForm ? 'Hide Connection' : 'Configure MySQL'}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const token = await resolveOpsToken();
-                          if (!token) return;
-                          setIsExportingDb('sql');
-                          setFirestoreSyncNotice(null);
-                          try {
-                            await downloadDatabaseExportApi(token, 'sql');
-                            setFirestoreSyncNotice('Downloaded SQL dump file (offside.sql).');
-                          } catch (err) {
-                            setFirestoreSyncNotice(
-                              err instanceof Error ? err.message : 'Unable to export SQL dump.'
-                            );
-                          } finally {
-                            setIsExportingDb(null);
-                          }
-                        }}
-                        disabled={isExportingDb !== null}
-                        className={secondaryBtnClass}
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>{isExportingDb === 'sql' ? 'Preparing...' : 'Download .sql'}</span>
-                      </button>
+
                       <button
                         type="button"
                         onClick={() => void loadDatabaseStats()}
@@ -2281,317 +2245,423 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                     </div>
                   </div>
 
-                  {dbStats?.mysql?.configured && (
-                    <div
-                      className={`p-2.5 rounded-lg border text-xs ${
-                        dbStats.mysql.status === 'connected'
-                          ? 'bg-[#162018] border-emerald-700/40 text-emerald-200'
-                          : 'bg-[#2a1f16] border-amber-700/40 text-amber-200'
-                      }`}
-                    >
-                      cPanel MySQL ({dbStats.mysql.host} / {dbStats.mysql.database}):{' '}
-                      <span className="font-medium capitalize">{dbStats.mysql.status}</span>
-                      {dbStats.mysql.source === 'saved'
-                        ? ' · Saved link'
-                        : dbStats.mysql.source === 'env'
-                        ? ' · Env var'
-                        : ''}
-                      {dbStats.mysql.pendingWrites > 0
-                        ? ` · ${dbStats.mysql.pendingWrites} pending writes`
-                        : ''}
-                      {dbStats.mysql.lastError ? ` · ${dbStats.mysql.lastError}` : ''}
+                  {/* Connection Status Pill */}
+                  <div
+                    className={`p-2.5 rounded-lg border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                      dbStats?.mysql?.status === 'connected'
+                        ? 'bg-[#162018] border-emerald-700/40 text-emerald-200'
+                        : dbStats?.mysql?.status === 'error'
+                          ? 'bg-[#2a1717] border-red-700/40 text-red-200'
+                          : 'bg-[#221d14] border-amber-700/40 text-amber-200'
+                    }`}
+                  >
+                    <span>
+                      MySQL status:{' '}
+                      <span className="font-semibold">
+                        {dbStats?.mysql?.status === 'connected'
+                          ? 'Connected'
+                          : dbStats?.mysql?.status === 'connecting'
+                            ? 'Connecting...'
+                            : dbStats?.mysql?.status === 'error'
+                              ? 'Connection error'
+                              : 'Not configured (using fresh local SQLite cache until MySQL host is added)'}
+                      </span>
+                    </span>
+                    {dbStats?.mysql?.lastSyncedAt && (
+                      <span className="font-mono text-[11px] opacity-80">
+                        Last sync: {new Date(dbStats.mysql.lastSyncedAt).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+
+                  {dbStats?.mysql?.lastError && (
+                    <div className="p-2.5 rounded-lg border bg-[#2a1717] border-red-700/40 text-red-200 text-xs font-mono">
+                      {dbStats.mysql.lastError}
                     </div>
                   )}
 
-                  {/* Admin MySQL Connection String & Credentials Input */}
-                  {canManageIntegrations && (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const token = await resolveOpsToken();
-                        if (!token) return;
-                        setIsSyncingMysql('save_url');
-                        setFirestoreSyncNotice(null);
-                        try {
-                          const res =
-                            mysqlInputMode === 'url'
-                              ? await saveMysqlConnectionStringApi(token, mysqlUrlDraft.trim())
-                              : await saveMysqlConnectionStringApi(token, {
-                                  host: mysqlHostDraft.trim(),
-                                  port: Number(mysqlPortDraft) || 3306,
-                                  database: mysqlDbNameDraft.trim(),
-                                  username: mysqlUserDraft.trim(),
-                                  password: mysqlPasswordDraft,
-                                });
-                          setDbStats(res.stats);
-                          setMysqlUrlDraft('');
-                          setMysqlPasswordDraft('');
-                          setFirestoreSyncNotice(res.message);
-                        } catch (err) {
-                          setFirestoreSyncNotice(
-                            err instanceof Error ? err.message : 'Unable to save MySQL connection settings.'
-                          );
-                        } finally {
-                          setIsSyncingMysql(null);
-                        }
-                      }}
-                      className="p-4 rounded-xl bg-[#141416] border border-[#2c2c31] space-y-3.5"
-                    >
+                  {/* MySQL Setup Form */}
+                  {(showMysqlForm || !dbStats?.mysql?.configured) && (
+                    <div className="p-4 rounded-xl bg-[#18181b] border border-[#2c2c31] space-y-3 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Link2 className="w-3.5 h-3.5 text-emerald-400" />
-                          <span className="text-xs font-semibold text-white">
-                            MySQL Database Connection
-                          </span>
+                        <span className="font-semibold text-white">
+                          Connect a MySQL / MariaDB database
+                        </span>
+                        <span className="text-[11px] text-[#71717a] font-mono">
+                          Or set MYSQL_HOST, MYSQL_DATABASE, MYSQL_USER, MYSQL_PASSWORD env vars
+                        </span>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] text-[#a1a1aa] mb-1">
+                          Connection string (optional shortcut)
+                        </label>
+                        <input
+                          type="text"
+                          value={mysqlUrlDraft}
+                          onChange={(e) => setMysqlUrlDraft(e.target.value)}
+                          placeholder="mysql://username:password@host:3306/database_name"
+                          className={`${inputClass} font-mono`}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                        <div className="lg:col-span-2">
+                          <label className="block text-[11px] text-[#a1a1aa] mb-1">Host</label>
+                          <input
+                            type="text"
+                            value={mysqlHostDraft}
+                            onChange={(e) => setMysqlHostDraft(e.target.value)}
+                            placeholder="e.g. localhost or db.example.com"
+                            className={inputClass}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[#a1a1aa] mb-1">Port</label>
+                          <input
+                            type="number"
+                            value={mysqlPortDraft}
+                            onChange={(e) => setMysqlPortDraft(e.target.value)}
+                            placeholder="3306"
+                            className={`${inputClass} font-mono`}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[#a1a1aa] mb-1">Database</label>
+                          <input
+                            type="text"
+                            value={mysqlDbDraft}
+                            onChange={(e) => setMysqlDbDraft(e.target.value)}
+                            placeholder="offside_db"
+                            className={inputClass}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-[#a1a1aa] mb-1">Username</label>
+                          <input
+                            type="text"
+                            value={mysqlUserDraft}
+                            onChange={(e) => setMysqlUserDraft(e.target.value)}
+                            placeholder="db_user"
+                            className={inputClass}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                        <div>
+                          <label className="block text-[11px] text-[#a1a1aa] mb-1">Password</label>
+                          <input
+                            type="password"
+                            value={mysqlPasswordDraft}
+                            onChange={(e) => setMysqlPasswordDraft(e.target.value)}
+                            placeholder="Database password"
+                            className={inputClass}
+                          />
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
-                          <div className="flex items-center gap-0.5 p-0.5 bg-[#1b1b1f] border border-[#2e2e33] rounded-lg">
-                            <button
-                              type="button"
-                              onClick={() => setMysqlInputMode('fields')}
-                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
-                                mysqlInputMode === 'fields'
-                                  ? 'bg-white text-[#111113] font-semibold'
-                                  : 'text-[#a1a1aa] hover:text-white'
-                              }`}
-                            >
-                              Database fields
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setMysqlInputMode('url')}
-                              className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
-                                mysqlInputMode === 'url'
-                                  ? 'bg-white text-[#111113] font-semibold'
-                                  : 'text-[#a1a1aa] hover:text-white'
-                              }`}
-                            >
-                              Connection string
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            disabled={mysqlBusyAction !== null}
+                            onClick={async () => {
+                              const token = await resolveOpsToken();
+                              if (!token) return;
+                              setMysqlBusyAction('save');
+                              setDbNotice(null);
+                              setDbError(null);
+                              try {
+                                const payload = mysqlUrlDraft.trim()
+                                  ? mysqlUrlDraft.trim()
+                                  : {
+                                      host: mysqlHostDraft.trim(),
+                                      port: Number(mysqlPortDraft) || 3306,
+                                      database: mysqlDbDraft.trim(),
+                                      username: mysqlUserDraft.trim(),
+                                      password: mysqlPasswordDraft,
+                                    };
+                                const res = await saveMysqlConnectionStringApi(token, payload);
+                                setDbStats(res.stats);
+                                if (res.ok) {
+                                  setDbNotice(res.message);
+                                  setMysqlPasswordDraft('');
+                                  setShowMysqlForm(false);
+                                } else {
+                                  setDbError(res.message);
+                                }
+                              } catch (err) {
+                                setDbError(
+                                  err instanceof Error ? err.message : 'Unable to save MySQL connection.'
+                                );
+                              } finally {
+                                setMysqlBusyAction(null);
+                              }
+                            }}
+                            className={primaryBtnClass}
+                          >
+                            <CheckCircle className="w-3.5 h-3.5" />
+                            <span>{mysqlBusyAction === 'save' ? 'Connecting...' : 'Save & connect'}</span>
+                          </button>
                           {dbStats?.mysql?.source === 'saved' && (
                             <button
                               type="button"
-                              disabled={isSyncingMysql !== null}
+                              disabled={mysqlBusyAction !== null}
                               onClick={async () => {
                                 const token = await resolveOpsToken();
                                 if (!token) return;
-                                setIsSyncingMysql('clear_url');
-                                setFirestoreSyncNotice(null);
+                                setMysqlBusyAction('clear');
+                                setDbNotice(null);
+                                setDbError(null);
                                 try {
                                   const res = await clearMysqlConnectionStringApi(token);
                                   setDbStats(res.stats);
-                                  setFirestoreSyncNotice(res.message);
+                                  setDbNotice(res.message);
                                 } catch (err) {
-                                  setFirestoreSyncNotice(
-                                    err instanceof Error ? err.message : 'Unable to clear saved link.'
+                                  setDbError(
+                                    err instanceof Error ? err.message : 'Unable to clear saved MySQL link.'
                                   );
                                 } finally {
-                                  setIsSyncingMysql(null);
+                                  setMysqlBusyAction(null);
                                 }
                               }}
-                              className="text-[11px] text-rose-300 hover:text-rose-200 underline cursor-pointer"
+                              className={secondaryBtnClass}
                             >
-                              {isSyncingMysql === 'clear_url' ? 'Clearing...' : 'Clear saved link'}
+                              <span>Clear saved link</span>
                             </button>
                           )}
                         </div>
                       </div>
-
-                      {mysqlInputMode === 'fields' ? (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label
-                              htmlFor="admin-mysql-db-name"
-                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
-                            >
-                              Database Name
-                            </label>
-                            <input
-                              id="admin-mysql-db-name"
-                              type="text"
-                              required
-                              value={mysqlDbNameDraft}
-                              onChange={(e) => setMysqlDbNameDraft(e.target.value)}
-                              placeholder="e.g. username_dbname"
-                              autoComplete="off"
-                              className={`${inputClass} font-mono`}
-                            />
-                            <p className="text-[11px] text-[#71717a] mt-1">
-                              The full name of your database (often includes a prefix like <span className="font-mono text-[#a1a1aa]">username_dbname</span>).
-                            </p>
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="admin-mysql-db-user"
-                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
-                            >
-                              Database Username
-                            </label>
-                            <input
-                              id="admin-mysql-db-user"
-                              type="text"
-                              required
-                              value={mysqlUserDraft}
-                              onChange={(e) => setMysqlUserDraft(e.target.value)}
-                              placeholder="e.g. username_dbuser"
-                              autoComplete="off"
-                              className={`${inputClass} font-mono`}
-                            />
-                            <p className="text-[11px] text-[#71717a] mt-1">
-                              The specific user assigned to that database.
-                            </p>
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="admin-mysql-db-password"
-                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
-                            >
-                              Database Password
-                            </label>
-                            <input
-                              id="admin-mysql-db-password"
-                              type="password"
-                              value={mysqlPasswordDraft}
-                              onChange={(e) => setMysqlPasswordDraft(e.target.value)}
-                              placeholder="Database user password"
-                              autoComplete="new-password"
-                              className={`${inputClass} font-mono`}
-                            />
-                            <p className="text-[11px] text-[#71717a] mt-1">
-                              The password created for that database user (not your hosting login password).
-                            </p>
-                          </div>
-
-                          <div>
-                            <label
-                              htmlFor="admin-mysql-db-host"
-                              className="block text-[11px] font-medium text-[#e4e4e7] mb-1"
-                            >
-                              Database Host
-                            </label>
-                            <div className="flex gap-2">
-                              <input
-                                id="admin-mysql-db-host"
-                                type="text"
-                                required
-                                value={mysqlHostDraft}
-                                onChange={(e) => setMysqlHostDraft(e.target.value)}
-                                placeholder="localhost"
-                                autoComplete="off"
-                                className={`${inputClass} flex-1 font-mono`}
-                              />
-                              <input
-                                id="admin-mysql-db-port"
-                                type="number"
-                                min={1}
-                                max={65535}
-                                value={mysqlPortDraft}
-                                onChange={(e) => setMysqlPortDraft(e.target.value)}
-                                aria-label="Database Port"
-                                placeholder="3306"
-                                className={`${inputClass} w-20 font-mono text-center`}
-                              />
-                            </div>
-                            <p className="text-[11px] text-[#71717a] mt-1">
-                              Usually <span className="font-mono text-[#a1a1aa]">localhost</span>, though some hosts provide a specific server URL or IP address (default port 3306).
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5">
-                          <label
-                            htmlFor="admin-mysql-connection-string"
-                            className="block text-[11px] font-medium text-[#e4e4e7]"
-                          >
-                            Full MySQL Connection String
-                          </label>
-                          <input
-                            id="admin-mysql-connection-string"
-                            type="password"
-                            required
-                            value={mysqlUrlDraft}
-                            onChange={(e) => setMysqlUrlDraft(e.target.value)}
-                            placeholder="mysql://username_dbuser:password@localhost:3306/username_dbname"
-                            autoComplete="off"
-                            className={`${inputClass} w-full font-mono`}
-                          />
-                          <p className="text-[11px] text-[#71717a]">
-                            Format: <span className="font-mono text-[#a1a1aa]">mysql://db_user:db_password@db_host:3306/db_name</span>
-                          </p>
-                        </div>
-                      )}
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                        <p className="text-[11px] text-[#71717a]">
-                          Stored strictly server-side (never exposed to browsers). For permanent persistence across GitHub redeploys, also set{' '}
-                          <span className="font-mono text-[#a1a1aa]">DATABASE_URL</span> in your host environment variables.
-                        </p>
-                        <button
-                          type="submit"
-                          disabled={
-                            isSyncingMysql !== null ||
-                            (mysqlInputMode === 'url'
-                              ? !mysqlUrlDraft.trim()
-                              : !mysqlHostDraft.trim() ||
-                                !mysqlDbNameDraft.trim() ||
-                                !mysqlUserDraft.trim())
-                          }
-                          className={`${primaryBtnClass} shrink-0 disabled:opacity-50`}
-                        >
-                          <Database className="w-3.5 h-3.5" />
-                          <span>{isSyncingMysql === 'save_url' ? 'Connecting...' : 'Connect & Save'}</span>
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  {firestoreSyncNotice && (
-                    <div className="p-2.5 bg-[#1d281f] border border-emerald-700/40 rounded-lg text-emerald-200 text-xs">
-                      {firestoreSyncNotice}
                     </div>
                   )}
 
-                  {dbStats && (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
-                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
-                        <span className="text-[11px] text-[#71717a] block">Stored products</span>
-                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
-                          {dbStats.tableCounts.products}
-                        </span>
+                  {/* Table Counts */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs">
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Products</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.products ?? products.length}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Orders</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.orders ?? orders.length}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Invoices</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.invoices ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Accounts</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.users ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Profiles</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.customerProfiles ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Paynow</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.paynowTransactions ?? 0}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Alarms</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.stockAlarms ?? stockAlarms.length}
+                      </span>
+                    </div>
+                    <div className="p-2.5 bg-[#141416] border border-[#2c2c31] rounded-lg">
+                      <span className="text-[11px] text-[#71717a] block">Audit logs</span>
+                      <span className="font-mono font-semibold text-white text-sm tabular-nums">
+                        {dbStats?.tableCounts.syncLogs ?? syncLogs.length}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Sync, Export & Fresh Reset Controls */}
+                  <div className="pt-2 border-t border-[#2a2a2f] flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={mysqlBusyAction !== null || !dbStats?.mysql?.configured}
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setMysqlBusyAction('push');
+                          setDbNotice(null);
+                          setDbError(null);
+                          try {
+                            const res = await syncMysqlDatabaseApi(token, 'push');
+                            setDbStats(res.stats);
+                            setDbNotice(`Pushed ${res.pushedRows ?? 0} rows to MySQL.`);
+                          } catch (err) {
+                            setDbError(err instanceof Error ? err.message : 'Push to MySQL failed.');
+                          } finally {
+                            setMysqlBusyAction(null);
+                          }
+                        }}
+                        className={secondaryBtnClass}
+                      >
+                        <ArrowUpFromLine className="w-3.5 h-3.5" />
+                        <span>{mysqlBusyAction === 'push' ? 'Pushing...' : 'Push to MySQL'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={mysqlBusyAction !== null || !dbStats?.mysql?.configured}
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setMysqlBusyAction('pull');
+                          setDbNotice(null);
+                          setDbError(null);
+                          try {
+                            const res = await syncMysqlDatabaseApi(token, 'pull');
+                            setDbStats(res.stats);
+                            setDbNotice(`Pulled ${res.pulledRows ?? 0} rows from MySQL.`);
+                            if (onStoreOverlayUpdated) await onStoreOverlayUpdated();
+                          } catch (err) {
+                            setDbError(err instanceof Error ? err.message : 'Pull from MySQL failed.');
+                          } finally {
+                            setMysqlBusyAction(null);
+                          }
+                        }}
+                        className={secondaryBtnClass}
+                      >
+                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                        <span>{mysqlBusyAction === 'pull' ? 'Pulling...' : 'Pull from MySQL'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isExportingDb !== null}
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setIsExportingDb('sql');
+                          setDbNotice(null);
+                          setDbError(null);
+                          try {
+                            await downloadDatabaseExportApi(token, 'sql');
+                            setDbNotice('Downloaded fresh MySQL dump (offside.sql).');
+                          } catch (err) {
+                            setDbError(err instanceof Error ? err.message : 'Unable to export SQL dump.');
+                          } finally {
+                            setIsExportingDb(null);
+                          }
+                        }}
+                        className={secondaryBtnClass}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isExportingDb === 'sql' ? 'Preparing...' : 'Export MySQL .sql'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isExportingDb !== null}
+                        onClick={async () => {
+                          const token = await resolveOpsToken();
+                          if (!token) return;
+                          setIsExportingDb('db');
+                          setDbNotice(null);
+                          setDbError(null);
+                          try {
+                            await downloadDatabaseExportApi(token, 'db');
+                            setDbNotice('Downloaded SQLite backup (offside.db).');
+                          } catch (err) {
+                            setDbError(err instanceof Error ? err.message : 'Unable to export backup.');
+                          } finally {
+                            setIsExportingDb(null);
+                          }
+                        }}
+                        className={secondaryBtnClass}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isExportingDb === 'db' ? 'Preparing...' : 'Export .db'}</span>
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={mysqlBusyAction !== null}
+                      onClick={() => setShowResetConfirm((prev) => !prev)}
+                      className="px-3 py-1.5 rounded-lg border border-red-700/50 bg-red-950/40 hover:bg-red-900/50 text-red-200 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Reset database afresh</span>
+                    </button>
+                  </div>
+
+                  {showResetConfirm && (
+                    <div className="p-3.5 rounded-xl bg-[#2a1717] border border-red-700/50 text-xs text-red-100 space-y-2.5">
+                      <p className="font-semibold">
+                        This clears catalog products, orders, invoices, alarms, and logs in the local database (and connected MySQL server).
+                      </p>
+                      <label className="flex items-center gap-2 text-red-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={preserveAccountsOnReset}
+                          onChange={(e) => setPreserveAccountsOnReset(e.target.checked)}
+                          className="accent-red-500 rounded"
+                        />
+                        <span>Keep existing superuser, staff, and customer accounts</span>
+                      </label>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={mysqlBusyAction !== null}
+                          onClick={async () => {
+                            const token = await resolveOpsToken();
+                            if (!token) return;
+                            setMysqlBusyAction('reset');
+                            setDbNotice(null);
+                            setDbError(null);
+                            try {
+                              const res = await resetServerDatabaseApi(token, {
+                                preserveAccounts: preserveAccountsOnReset,
+                              });
+                              setDbStats(res.stats);
+                              setDbNotice(res.message);
+                              setShowResetConfirm(false);
+                              if (onStoreOverlayUpdated) await onStoreOverlayUpdated();
+                            } catch (err) {
+                              setDbError(
+                                err instanceof Error ? err.message : 'Unable to reset database.'
+                              );
+                            } finally {
+                              setMysqlBusyAction(null);
+                            }
+                          }}
+                          className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        >
+                          {mysqlBusyAction === 'reset' ? 'Resetting...' : 'Confirm fresh reset'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowResetConfirm(false)}
+                          className={secondaryBtnClass}
+                        >
+                          Cancel
+                        </button>
                       </div>
-                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
-                        <span className="text-[11px] text-[#71717a] block">Orders</span>
-                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
-                          {dbStats.tableCounts.orders}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
-                        <span className="text-[11px] text-[#71717a] block">Saved profiles</span>
-                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
-                          {dbStats.tableCounts.customerProfiles}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
-                        <span className="text-[11px] text-[#71717a] block">Accounts</span>
-                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
-                          {dbStats.tableCounts.users}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
-                        <span className="text-[11px] text-[#71717a] block">Paynow records</span>
-                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
-                          {dbStats.tableCounts.paynowTransactions}
-                        </span>
-                      </div>
-                      <div className="p-3 bg-[#141416] border border-[#2c2c31] rounded-lg">
-                        <span className="text-[11px] text-[#71717a] block">Audit entries</span>
-                        <span className="font-mono font-semibold text-white text-sm tabular-nums">
-                          {dbStats.tableCounts.syncLogs}
-                        </span>
-                      </div>
+                    </div>
+                  )}
+
+                  {dbNotice && (
+                    <div className="p-2.5 bg-[#1d281f] border border-emerald-700/40 rounded-lg text-emerald-200 text-xs">
+                      {dbNotice}
+                    </div>
+                  )}
+                  {dbError && (
+                    <div className="p-2.5 bg-[#2a1717] border border-red-700/40 rounded-lg text-red-200 text-xs">
+                      {dbError}
                     </div>
                   )}
                 </div>
@@ -4379,11 +4449,31 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 </div>
 
                                 <div className="md:col-span-7 p-4 rounded-xl bg-[#1f1f23] border border-[#2c2c31] space-y-3">
-                                  <span className="text-xs font-semibold text-white block">
-                                    {canExecuteDispatch
-                                      ? 'Dispatch fulfillment'
-                                      : 'Dispatch status (Read-only)'}
-                                  </span>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <span className="text-xs font-semibold text-white block">
+                                        {canExecuteDispatch
+                                          ? 'Dispatch fulfillment'
+                                          : 'Dispatch status (Read-only)'}
+                                      </span>
+                                      <span className="text-[11px] font-mono text-[#71717a]">
+                                        Invoice #{order.invoiceNumber || `INV-${order.orderNumber.replace(/^OF-/i, '')}`}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={downloadingInvoiceFor === order.orderNumber}
+                                      onClick={() => handleDownloadOrderInvoice(order)}
+                                      className={secondaryBtnClass}
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>
+                                        {downloadingInvoiceFor === order.orderNumber
+                                          ? 'Generating...'
+                                          : 'Download invoice'}
+                                      </span>
+                                    </button>
+                                  </div>
 
                                   {!canExecuteDispatch ? (
                                     <div className="p-3 rounded-lg bg-[#18181b] border border-amber-600/30 text-xs text-amber-200 space-y-1.5">
@@ -5032,11 +5122,21 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                 }
                                 const res = await saveWooCommerceCredentialsApi(token, payload);
                                 setWooStatus(res.status);
+                                let backedUp = false;
+                                if (isFirebaseAdmin) {
+                                  try {
+                                    backedUp = await saveWooSecretsInFirestore(payload);
+                                  } catch {
+                                    // Non-fatal if Firestore backup fails
+                                  }
+                                }
                                 setWooConsumerKeyDraft('');
                                 setWooConsumerSecretDraft('');
                                 setWooWebhookSecretDraft('');
                                 setWooNotice(
-                                  `WooCommerce REST API settings saved for ${res.status.storeHost || wooStoreUrlDraft.trim()}.`
+                                  `WooCommerce REST API settings saved for ${res.status.storeHost || wooStoreUrlDraft.trim()}${
+                                    backedUp ? ' and backed up to your owner-only Cloud Firestore record.' : '.'
+                                  }`
                                 );
                               } catch (err) {
                                 setWooError(
@@ -5113,13 +5213,28 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                                     integrationId: paynowIdDraft.trim(),
                                     integrationKey: paynowKeyDraft.trim(),
                                   });
+                                  let backedUp = false;
+                                  if (isFirebaseAdmin) {
+                                    try {
+                                      backedUp = await savePaynowSecretsInFirestore({
+                                        integrationId: paynowIdDraft.trim(),
+                                        integrationKey: paynowKeyDraft.trim(),
+                                      });
+                                    } catch {
+                                      // Non-fatal if Firestore backup fails
+                                    }
+                                  }
                                   setPaynowConfiguredStatus({
                                     configured: res.status.configured,
                                     source: res.status.credentialSource,
                                   });
                                   setPaynowIdDraft('');
                                   setPaynowKeyDraft('');
-                                  setWooNotice('Paynow Zimbabwe credentials saved to server.');
+                                  setWooNotice(
+                                    backedUp
+                                      ? 'Paynow Zimbabwe credentials saved to server and backed up to your owner-only Cloud Firestore record.'
+                                      : 'Paynow Zimbabwe credentials saved to server.'
+                                  );
                                 } catch (err) {
                                   setWooError(
                                     err instanceof Error ? err.message : 'Failed to save Paynow credentials.'
@@ -5206,7 +5321,20 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
                           try {
                             const res = await pullWooProductsApi(token);
                             setWooStatus(res.status);
-                            setWooNotice(res.message);
+                            let notice = res.message;
+                            if (isFirebaseAdmin && res.overlay?.createdProducts?.length) {
+                              try {
+                                const synced = await syncServerCatalogToFirestoreAsAdmin(
+                                  res.overlay.createdProducts
+                                );
+                                if (synced > 0) {
+                                  notice += ` Synced ${synced} new SKUs to Cloud Firestore.`;
+                                }
+                              } catch {
+                                // Non-fatal if Firestore sync fails during Woo import
+                              }
+                            }
+                            setWooNotice(notice);
                             await onStoreOverlayUpdated?.(res.overlay);
                           } catch (err) {
                             setWooError(

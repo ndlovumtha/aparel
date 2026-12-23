@@ -10,6 +10,7 @@ import {
   dbFlushMysql,
   dbPullFromMysql,
   dbPushToMysql,
+  dbResetDatabaseAfresh,
   dbSaveAndConnectMysqlUrl,
   dbTestMysqlConnection,
 } from './database.ts';
@@ -27,11 +28,13 @@ import {
   deleteRightsProfile,
   deleteStaffAccount,
   dispatchOrderOnServer,
+  exportAuthVaultSnapshot,
   getAccountById,
   getBootstrapStatus,
   getCustomerProfileOnServer,
   getEffectiveServerProducts,
   getOperationsSnapshot,
+  getOrderInvoiceOnServer,
   getOrderShippingOnServer,
   getOrderTrackingOnServer,
   getOrdersForUser,
@@ -43,6 +46,7 @@ import {
   listStaffAccounts,
   normalizeStaffPermissions,
   registerCustomerAccount,
+  restoreAuthVaultSnapshot,
   revokeSessionToken,
   runCommerceAuditOnServer,
   saveCommerceConfigOnServer,
@@ -158,6 +162,52 @@ async function requireCheckoutCaller(
   res.status(401).json({ error: 'Invalid or expired authentication token.' });
 }
 
+async function requireCustomerOrSessionAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const verifiedSession = verifySessionToken(token);
+  if (verifiedSession) {
+    const account = getAccountById(verifiedSession.sub);
+    if (account) {
+      req.sessionUser = account;
+      req.rawToken = token;
+      next();
+      return;
+    }
+  }
+
+  const firebaseUser = await verifyFirebaseIdToken(token);
+  if (firebaseUser) {
+    const adminEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'blujay1809@gmail.com')
+      .trim()
+      .toLowerCase();
+    const isOwner = firebaseUser.email.toLowerCase() === adminEmail;
+    req.sessionUser = {
+      id: firebaseUser.uid,
+      username: firebaseUser.email.split('@')[0].slice(0, 32) || 'customer',
+      email: firebaseUser.email,
+      fullName: firebaseUser.email.split('@')[0] || 'Customer',
+      role: isOwner ? 'superuser' : 'customer',
+      permissions: isOwner ? [...ALL_STAFF_PERMISSIONS] : [],
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+    req.rawToken = token;
+    next();
+    return;
+  }
+
+  res.status(401).json({ error: 'Invalid or expired authentication token.' });
+}
+
 function requireRole(allowedRoles: AccountRole[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
     requireAuth(req, res, () => {
@@ -243,6 +293,36 @@ async function requireWooOperator(
   }
 
   res.status(401).json({ error: 'Valid operations admin authentication required.' });
+}
+
+async function requireFirebaseOwner(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Verified Google owner sign-in required.' });
+    return;
+  }
+
+  const firebaseUser = await verifyFirebaseIdToken(token);
+  if (!firebaseUser) {
+    res.status(401).json({ error: 'Invalid or expired Google owner authentication token.' });
+    return;
+  }
+
+  const adminEmail = (process.env.ADMIN_BOOTSTRAP_EMAIL || 'blujay1809@gmail.com')
+    .trim()
+    .toLowerCase();
+  if (firebaseUser.email.toLowerCase() !== adminEmail) {
+    res.status(403).json({ error: 'Only the verified store owner account can access the auth backup vault.' });
+    return;
+  }
+
+  req.wooActorLabel = firebaseUser.email;
+  req.rawToken = token;
+  next();
 }
 
 function extractSafeRequestOrigin(req: Request): string | undefined {
@@ -348,16 +428,19 @@ export function registerApiRoutes(app: Express): void {
       const dbStats = getServerDatabaseStats();
       res.json({
         status: 'ok',
+        primaryDatabase: 'mysql',
         database: dbStats.engine,
         storageStatus: dbStats.status,
-        mysql: dbStats.mysql
+        ...(dbStats.mysql
           ? {
-              configured: dbStats.mysql.configured,
-              status: dbStats.mysql.status,
-              pendingWrites: dbStats.mysql.pendingWrites,
-              lastSyncedAt: dbStats.mysql.lastSyncedAt,
+              mysql: {
+                configured: dbStats.mysql.configured,
+                status: dbStats.mysql.status,
+                pendingWrites: dbStats.mysql.pendingWrites,
+                lastSyncedAt: dbStats.mysql.lastSyncedAt,
+              },
             }
-          : undefined,
+          : {}),
       });
     } catch {
       res.status(500).json({ status: 'error', database: 'unavailable' });
@@ -427,6 +510,35 @@ export function registerApiRoutes(app: Express): void {
     }
     res.json({ ok: true });
   });
+
+  // ================= OWNER-ONLY AUTH VAULT BACKUP & RESTORE =================
+
+  app.get(
+    '/api/admin/auth-vault/export',
+    requireFirebaseOwner,
+    (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(exportAuthVaultSnapshot());
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/auth-vault/restore',
+    requireFirebaseOwner,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store');
+        const result = restoreAuthVaultSnapshot(req.body ?? {});
+        res.json(result);
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
 
   // ================= STAFF ACCOUNTS & RIGHTS PROFILES (SUPERUSER ONLY) =================
 
@@ -708,6 +820,31 @@ export function registerApiRoutes(app: Express): void {
 
         const result = await dbSaveAndConnectMysqlUrl(connectionString);
         res.json({ action: 'save', ...result, stats: getServerDatabaseStats() });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.post(
+    '/api/store/database/reset',
+    requireWooOperator,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (String(req.body?.confirm || '').trim() !== 'RESET') {
+          res.status(400).json({ error: 'Confirmation token "RESET" is required.' });
+          return;
+        }
+        const preserveAccounts = req.body?.preserveAccounts !== false;
+        const { stats, mysqlReset } = await dbResetDatabaseAfresh({ preserveAccounts });
+        res.json({
+          ok: true,
+          mysqlReset,
+          message: mysqlReset
+            ? 'Database environment reset afresh in both MySQL and local cache.'
+            : 'Local database environment reset afresh with clean schema.',
+          stats,
+        });
       } catch (err) {
         handleError(res, err);
       }
@@ -1355,53 +1492,69 @@ export function registerApiRoutes(app: Express): void {
 
   // ================= CUSTOMER ORDERS & DISPATCH =================
 
-  app.post('/api/orders', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const { items, customer, discountPercentage, currentProducts } = req.body ?? {};
-      const order = createOrderOnServer({
-        user: req.sessionUser!,
-        items: Array.isArray(items) ? items : [],
-        customer,
-        discountPercentage: Number(discountPercentage ?? 0),
-        currentProducts: Array.isArray(currentProducts) ? currentProducts : [],
-      });
-      void syncLocalOrderToWooCommerce(order.orderNumber);
-      res.status(201).json({ order, overlay: getPublicStoreOverlay() });
-    } catch (err) {
-      handleError(res, err);
+  app.post(
+    '/api/orders',
+    requireCustomerOrSessionAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const { items, customer, discountPercentage, currentProducts } = req.body ?? {};
+        const order = createOrderOnServer({
+          user: req.sessionUser!,
+          items: Array.isArray(items) ? items : [],
+          customer,
+          discountPercentage: Number(discountPercentage ?? 0),
+          currentProducts: Array.isArray(currentProducts) ? currentProducts : [],
+        });
+        void syncLocalOrderToWooCommerce(order.orderNumber);
+        res.status(201).json({ order, overlay: getPublicStoreOverlay() });
+      } catch (err) {
+        handleError(res, err);
+      }
     }
-  });
+  );
 
-  app.get('/api/customer/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const profile = getCustomerProfileOnServer(req.sessionUser!.id);
-      res.json({ profile });
-    } catch (err) {
-      handleError(res, err);
+  app.get(
+    '/api/customer/profile',
+    requireCustomerOrSessionAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const profile = getCustomerProfileOnServer(req.sessionUser!.id);
+        res.json({ profile });
+      } catch (err) {
+        handleError(res, err);
+      }
     }
-  });
+  );
 
-  app.put('/api/customer/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const profile = saveCustomerProfileOnServer(req.sessionUser!.id, req.body ?? {});
-      res.json({ profile });
-    } catch (err) {
-      handleError(res, err);
+  app.put(
+    '/api/customer/profile',
+    requireCustomerOrSessionAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const profile = saveCustomerProfileOnServer(req.sessionUser!.id, req.body ?? {});
+        res.json({ profile });
+      } catch (err) {
+        handleError(res, err);
+      }
     }
-  });
+  );
 
-  app.get('/api/orders/mine', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const orders = getOrdersForUser(req.sessionUser!.id);
-      res.json({ orders });
-    } catch (err) {
-      handleError(res, err);
+  app.get(
+    '/api/orders/mine',
+    requireCustomerOrSessionAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const orders = getOrdersForUser(req.sessionUser!.id);
+        res.json({ orders });
+      } catch (err) {
+        handleError(res, err);
+      }
     }
-  });
+  );
 
   app.get(
     '/api/orders/:orderNumber/shipping',
-    requireAuth,
+    requireCustomerOrSessionAuth,
     (req: AuthenticatedRequest, res: Response) => {
       try {
         const info = getOrderShippingOnServer(
@@ -1409,6 +1562,22 @@ export function registerApiRoutes(app: Express): void {
           req.sessionUser!
         );
         res.json({ shipping: info });
+      } catch (err) {
+        handleError(res, err);
+      }
+    }
+  );
+
+  app.get(
+    '/api/orders/:orderNumber/invoice',
+    requireCustomerOrSessionAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = getOrderInvoiceOnServer(
+          String(req.params.orderNumber || ''),
+          req.sessionUser!
+        );
+        res.json(result);
       } catch (err) {
         handleError(res, err);
       }

@@ -43,8 +43,15 @@ import {
   CustomerOrderItem,
   CustomerOrderRecord,
   OrderPrivateShippingInfo,
+  SalesInvoiceRecord,
 } from '../types/store';
 export type { CustomerOrderItem, CustomerOrderRecord, OrderPrivateShippingInfo };
+import type {
+  AuthSuperuserBackup,
+  AuthUserBackup,
+  AuthVaultSnapshot,
+  RightsProfileBackup,
+} from './authApi';
 import { INITIAL_PRODUCTS, LEGACY_SAMPLE_PRODUCT_IDS } from '../data/products';
 import { calculateOrderTotals, DEFAULT_COMMERCE_CONFIG } from './ecommerce';
 import {
@@ -253,8 +260,9 @@ export function subscribeToProducts(
   onData: (products: Product[], fromDb: boolean) => void
 ): Unsubscribe {
   const path = 'products';
+  const q = query(collection(db, path), limit(200));
   return onSnapshot(
-    collection(db, path),
+    q,
     (snapshot) => {
       if (snapshot.empty) {
         onData([], false);
@@ -319,8 +327,9 @@ export function subscribeToPromotions(
   onData: (promos: FirestorePromotion[]) => void
 ): Unsubscribe {
   const path = 'promotions';
+  const q = query(collection(db, path), limit(50));
   return onSnapshot(
-    collection(db, path),
+    q,
     (snapshot) => {
       if (snapshot.empty) {
         onData(INITIAL_PROMOTIONS);
@@ -792,8 +801,9 @@ export function subscribeToStockAlarms(
   onData: (alarms: StockAlarm[]) => void
 ): Unsubscribe {
   const path = 'stockAlarms';
+  const q = query(collection(db, path), limit(100));
   return onSnapshot(
-    collection(db, path),
+    q,
     (snapshot) => {
       const list: StockAlarm[] = snapshot.docs
         .map((d) => {
@@ -1113,6 +1123,49 @@ export async function createOrderInFirestore(
   };
   batch.set(doc(db, 'tracking', orderNum), trackingPayload);
 
+  // 3b. Persisted Sales Invoice (PII-minimal; full address stays in /orders/{orderId}/private/shipping)
+  const invoiceNum = `INV-${orderNum.replace(/^OF-/i, '')}`;
+  const invoicePayload: Record<string, unknown> = {
+    invoiceNumber: invoiceNum,
+    orderNumber: orderNum,
+    userId: user.uid,
+    orderRef,
+    issueDate: orderDate,
+    storeName: clampStr(commerceConfig?.storeName || DEFAULT_COMMERCE_CONFIG.storeName, 120),
+    currency:
+      commerceConfig?.currency === 'EUR' || commerceConfig?.currency === 'GBP'
+        ? commerceConfig.currency
+        : 'USD',
+    customerName: clampStr(`${customer.firstName} ${customer.lastName}`.trim(), 120, 'Customer'),
+    destination: clampStr(`${customer.city}, ${customer.country}`, 120, 'Harare, Zimbabwe'),
+    items: items.slice(0, 25).map((it) => ({
+      title: clampStr(it.title, 120),
+      size: clampStr(it.size, 16),
+      color: clampStr(it.color, 60),
+      quantity: Math.max(1, Math.floor(it.quantity)),
+      unitPrice: Math.max(0, Number(it.price)),
+      lineTotal: Math.max(0, Number(it.price) * Math.max(1, Math.floor(it.quantity))),
+    })),
+    shippingMethod: customer.shippingMethod,
+    paymentMethod: customer.paymentMethod,
+    taxRatePercent: Math.max(0, Math.min(30, Number(commerceConfig?.taxRatePercent ?? 8))),
+    subtotal,
+    discountAmount,
+    shippingAmount,
+    taxAmount,
+    total,
+    estimatedDelivery,
+    paymentStatus: 'PAID',
+    orderStatus: 'Confirmed',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (customer.discountCode) {
+    invoicePayload.discountCode = clampStr(customer.discountCode, 32);
+    invoicePayload.discountPercentage = discountPercentage;
+  }
+  batch.set(doc(db, 'invoices', invoiceNum), invoicePayload);
+
   // 4. Decrement per-size and total inventory in Firestore if signed-in user is Admin
   const breachedProducts: { productId: string; productTitle: string; totalQty: number; floor: number; ceiling: number }[] = [];
   if (shouldDeduct) {
@@ -1196,6 +1249,7 @@ export async function createOrderInFirestore(
 
   return {
     orderNumber: orderNum,
+    invoiceNumber: invoiceNum,
     orderRef,
     date: orderDate,
     items,
@@ -1294,7 +1348,7 @@ export async function getUserOrdersFromFirestore(uid: string): Promise<
 > {
   const path = 'orders';
   try {
-    const q = query(collection(db, path), where('userId', '==', uid));
+    const q = query(collection(db, path), where('userId', '==', uid), limit(100));
     const snap = await getDocs(q);
     return snap.docs.map((d) => {
       const data = d.data();
@@ -1378,7 +1432,7 @@ export function subscribeToCustomerOrders(
   onData: (orders: CustomerOrderRecord[]) => void
 ): Unsubscribe {
   const path = 'orders';
-  const q = query(collection(db, path), where('userId', '==', uid));
+  const q = query(collection(db, path), where('userId', '==', uid), limit(100));
   return onSnapshot(
     q,
     (snap) => {
@@ -1397,8 +1451,9 @@ export function subscribeToAllOrdersForAdmin(
   onData: (orders: CustomerOrderRecord[]) => void
 ): Unsubscribe {
   const path = 'orders';
+  const q = query(collection(db, path), limit(200));
   return onSnapshot(
-    collection(db, path),
+    q,
     (snap) => {
       const orders = snap.docs
         .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
@@ -1515,6 +1570,17 @@ export async function dispatchOrderFromAdminInFirestore(params: {
       }
     }
 
+    const invoiceNum = `INV-${cleanOrderNum.replace(/^OF-/i, '')}`;
+    const invoiceSnap = await getDoc(doc(db, 'invoices', invoiceNum));
+    if (invoiceSnap.exists()) {
+      batch.update(doc(db, 'invoices', invoiceNum), {
+        orderStatus: nextStatus,
+        dispatchCourier: cleanCourier,
+        trackingNumber: cleanTracking,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     const breachedProducts: {
       productId: string;
       productTitle: string;
@@ -1610,6 +1676,63 @@ export async function getOrderShippingDetailsFromFirestore(
       postalCode: String(d.postalCode || ''),
       country: String(d.country || ''),
       phone: String(d.phone || ''),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function getInvoiceByOrderNumberFromFirestore(
+  orderNumber: string
+): Promise<SalesInvoiceRecord | null> {
+  const cleanOrderNum = orderNumber.trim().toUpperCase();
+  if (!/^[a-zA-Z0-9_-]{3,32}$/.test(cleanOrderNum)) return null;
+  const invoiceNum = cleanOrderNum.startsWith('INV-')
+    ? cleanOrderNum
+    : `INV-${cleanOrderNum.replace(/^OF-/i, '')}`;
+
+  const path = `invoices/${invoiceNum}`;
+  try {
+    const snap = await getDoc(doc(db, 'invoices', invoiceNum));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const currency: SalesInvoiceRecord['currency'] =
+      d.currency === 'EUR' || d.currency === 'GBP' ? d.currency : 'USD';
+    const paymentStatus: SalesInvoiceRecord['paymentStatus'] =
+      d.paymentStatus === 'PENDING' || d.paymentStatus === 'REFUNDED'
+        ? d.paymentStatus
+        : 'PAID';
+    return {
+      invoiceNumber: String(d.invoiceNumber || invoiceNum),
+      orderNumber: String(d.orderNumber || cleanOrderNum),
+      userId: String(d.userId || ''),
+      orderRef: String(d.orderRef || ''),
+      issueDate: String(d.issueDate || ''),
+      storeName: String(d.storeName || DEFAULT_COMMERCE_CONFIG.storeName),
+      currency,
+      customerName: String(d.customerName || 'Customer'),
+      destination: String(d.destination || ''),
+      items: Array.isArray(d.items) ? d.items : [],
+      shippingMethod: d.shippingMethod === 'standard' ? 'standard' : 'express',
+      paymentMethod: (d.paymentMethod || 'card') as SalesInvoiceRecord['paymentMethod'],
+      discountCode: d.discountCode ? String(d.discountCode) : undefined,
+      discountPercentage:
+        typeof d.discountPercentage === 'number' ? d.discountPercentage : undefined,
+      taxRatePercent: typeof d.taxRatePercent === 'number' ? d.taxRatePercent : undefined,
+      subtotal: Number(d.subtotal ?? 0),
+      discountAmount: Number(d.discountAmount ?? 0),
+      shippingAmount: Number(d.shippingAmount ?? 0),
+      taxAmount: Number(d.taxAmount ?? 0),
+      total: Number(d.total ?? 0),
+      estimatedDelivery: String(d.estimatedDelivery || ''),
+      paymentStatus,
+      orderStatus: (d.orderStatus || 'Confirmed') as OrderStatus,
+      dispatchCourier: d.dispatchCourier ? String(d.dispatchCourier) : undefined,
+      trackingNumber: d.trackingNumber ? String(d.trackingNumber) : undefined,
+      createdAtMillis:
+        typeof d.createdAt?.toMillis === 'function' ? Number(d.createdAt.toMillis()) : 0,
+      updatedAtMillis:
+        typeof d.updatedAt?.toMillis === 'function' ? Number(d.updatedAt.toMillis()) : 0,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -1713,11 +1836,12 @@ export async function syncServerCatalogToFirestoreAsAdmin(
   if (!user || !(await checkIsUserAdmin(user))) return 0;
 
   try {
-    const prodSnap = await getDocs(collection(db, 'products'));
+    const prodSnap = await getDocs(query(collection(db, 'products'), limit(450)));
     const existingIds = new Set(prodSnap.docs.map((d) => d.id));
+    const legacySet = new Set(LEGACY_SAMPLE_PRODUCT_IDS);
     const missing = catalogProducts.filter((p) => {
       const safeId = toSafeId(p.id);
-      return !existingIds.has(safeId);
+      return !existingIds.has(safeId) && !legacySet.has(safeId);
     });
 
     if (missing.length === 0) return 0;
@@ -1841,3 +1965,327 @@ export async function removeLegacySampleProductsFromFirestoreAsAdmin(): Promise<
     handleFirestoreError(error, OperationType.DELETE, 'products');
   }
 }
+
+// ================= OWNER-ONLY INTEGRATION CREDENTIALS BACKUP =================
+
+export interface WooSecretsDoc {
+  storeUrl: string;
+  consumerKey?: string;
+  consumerSecret?: string;
+  webhookSecret?: string;
+}
+
+export interface PaynowSecretsDoc {
+  integrationId: string;
+  integrationKey: string;
+}
+
+function isVerifiedOwner(): boolean {
+  const user = auth.currentUser;
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email?.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL.toLowerCase()
+  );
+}
+
+export async function getWooSecretsFromFirestore(): Promise<WooSecretsDoc | null> {
+  if (!isVerifiedOwner()) return null;
+  const path = 'adminSecrets/woocommerce';
+  try {
+    const snap = await getDoc(doc(db, 'adminSecrets', 'woocommerce'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const storeUrl = typeof d.storeUrl === 'string' ? d.storeUrl.trim() : '';
+    if (!storeUrl) return null;
+    return {
+      storeUrl,
+      ...(typeof d.consumerKey === 'string' && d.consumerKey.trim()
+        ? { consumerKey: d.consumerKey.trim() }
+        : {}),
+      ...(typeof d.consumerSecret === 'string' && d.consumerSecret.trim()
+        ? { consumerSecret: d.consumerSecret.trim() }
+        : {}),
+      ...(typeof d.webhookSecret === 'string' && d.webhookSecret.trim()
+        ? { webhookSecret: d.webhookSecret.trim() }
+        : {}),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveWooSecretsInFirestore(params: {
+  storeUrl?: string;
+  consumerKey?: string;
+  consumerSecret?: string;
+  webhookSecret?: string;
+}): Promise<boolean> {
+  if (!isVerifiedOwner()) return false;
+  const path = 'adminSecrets/woocommerce';
+  try {
+    const existing = await getWooSecretsFromFirestore().catch(() => null);
+    const storeUrl = clampStr(
+      params.storeUrl || existing?.storeUrl || 'https://store.offsideapparell.com',
+      240
+    );
+    if (storeUrl.length < 8) return false;
+
+    const payload: Record<string, unknown> = {
+      storeUrl,
+      updatedAt: serverTimestamp(),
+    };
+    const consumerKey = clampStr(params.consumerKey || existing?.consumerKey, 200);
+    const consumerSecret = clampStr(params.consumerSecret || existing?.consumerSecret, 200);
+    const webhookSecret = clampStr(params.webhookSecret || existing?.webhookSecret, 200);
+    if (consumerKey) payload.consumerKey = consumerKey;
+    if (consumerSecret) payload.consumerSecret = consumerSecret;
+    if (webhookSecret) payload.webhookSecret = webhookSecret;
+
+    await setDoc(doc(db, 'adminSecrets', 'woocommerce'), payload);
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function getPaynowSecretsFromFirestore(): Promise<PaynowSecretsDoc | null> {
+  if (!isVerifiedOwner()) return null;
+  const path = 'adminSecrets/paynow';
+  try {
+    const snap = await getDoc(doc(db, 'adminSecrets', 'paynow'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const integrationId = typeof d.integrationId === 'string' ? d.integrationId.trim() : '';
+    const integrationKey = typeof d.integrationKey === 'string' ? d.integrationKey.trim() : '';
+    if (!integrationId || !integrationKey) return null;
+    return { integrationId, integrationKey };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function savePaynowSecretsInFirestore(
+  params: PaynowSecretsDoc
+): Promise<boolean> {
+  if (!isVerifiedOwner()) return false;
+  const integrationId = clampStr(params.integrationId, 64);
+  const integrationKey = clampStr(params.integrationKey, 200);
+  if (!integrationId || !integrationKey) return false;
+  const path = 'adminSecrets/paynow';
+  try {
+    await setDoc(doc(db, 'adminSecrets', 'paynow'), {
+      integrationId,
+      integrationKey,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// ================= OWNER-ONLY AUTH VAULT (ACCOUNTS & HASHED CREDENTIALS) =================
+
+export async function getAuthVaultFromFirestore(): Promise<AuthVaultSnapshot> {
+  if (!isVerifiedOwner()) {
+    return { superuser: null, users: [], rightsProfiles: [] };
+  }
+
+  let superuser: AuthSuperuserBackup | null = null;
+  const users: AuthUserBackup[] = [];
+  const rightsProfiles: RightsProfileBackup[] = [];
+
+  try {
+    const superSnap = await getDoc(doc(db, 'adminAuthVault', 'superuser'));
+    if (superSnap.exists()) {
+      const d = superSnap.data();
+      if (
+        typeof d.id === 'string' &&
+        typeof d.username === 'string' &&
+        typeof d.email === 'string' &&
+        typeof d.passwordHash === 'string' &&
+        typeof d.salt === 'string'
+      ) {
+        superuser = {
+          id: d.id,
+          username: d.username,
+          email: d.email,
+          fullName: typeof d.fullName === 'string' ? d.fullName : 'Superuser Operations Lead',
+          passwordHash: d.passwordHash,
+          salt: d.salt,
+          active: typeof d.active === 'boolean' ? d.active : true,
+          createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
+        };
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, 'adminAuthVault/superuser');
+  }
+
+  try {
+    const usersSnap = await getDocs(
+      query(collection(db, 'adminAuthVault', 'directory', 'users'), limit(500))
+    );
+    for (const docSnap of usersSnap.docs) {
+      const d = docSnap.data();
+      if (
+        typeof d.id === 'string' &&
+        typeof d.username === 'string' &&
+        typeof d.email === 'string' &&
+        typeof d.passwordHash === 'string' &&
+        typeof d.salt === 'string'
+      ) {
+        const role: 'staff' | 'customer' = d.role === 'staff' ? 'staff' : 'customer';
+        users.push({
+          id: d.id,
+          username: d.username,
+          email: d.email,
+          fullName: typeof d.fullName === 'string' ? d.fullName : d.username,
+          role,
+          passwordHash: d.passwordHash,
+          salt: d.salt,
+          active: typeof d.active === 'boolean' ? d.active : true,
+          createdAt: typeof d.createdAt === 'string' ? d.createdAt : new Date().toISOString(),
+          ...(typeof d.createdBy === 'string' && d.createdBy ? { createdBy: d.createdBy } : {}),
+          ...(Array.isArray(d.permissions) ? { permissions: d.permissions } : {}),
+          ...(typeof d.rightsProfileName === 'string' && d.rightsProfileName
+            ? { rightsProfileName: d.rightsProfileName }
+            : {}),
+        });
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'adminAuthVault/directory/users');
+  }
+
+  try {
+    const profilesSnap = await getDocs(
+      query(collection(db, 'adminAuthVault', 'directory', 'rightsProfiles'), limit(100))
+    );
+    for (const docSnap of profilesSnap.docs) {
+      const d = docSnap.data();
+      if (
+        typeof d.id === 'string' &&
+        typeof d.name === 'string' &&
+        Array.isArray(d.permissions) &&
+        d.permissions.length > 0
+      ) {
+        rightsProfiles.push({
+          id: d.id,
+          name: d.name,
+          description: typeof d.description === 'string' ? d.description : '',
+          permissions: d.permissions,
+        });
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'adminAuthVault/directory/rightsProfiles');
+  }
+
+  return { superuser, users, rightsProfiles };
+}
+
+export async function syncAuthVaultToFirestore(snapshot: AuthVaultSnapshot): Promise<number> {
+  if (!isVerifiedOwner()) return 0;
+
+  type PendingWrite = { ref: ReturnType<typeof doc>; data: Record<string, unknown> };
+  const writes: PendingWrite[] = [];
+
+  if (snapshot.superuser) {
+    const s = snapshot.superuser;
+    writes.push({
+      ref: doc(db, 'adminAuthVault', 'superuser'),
+      data: {
+        id: toSafeId(s.id),
+        username: clampStr(s.username.toLowerCase(), 32),
+        email: clampStr(s.email.toLowerCase(), 160),
+        fullName: clampStr(s.fullName, 80, 'Superuser Operations Lead'),
+        passwordHash: s.passwordHash,
+        salt: s.salt,
+        active: Boolean(s.active),
+        createdAt: clampStr(s.createdAt, 64, new Date().toISOString()),
+        updatedAt: serverTimestamp(),
+      },
+    });
+  }
+
+  for (const u of snapshot.users.slice(0, 500)) {
+    const safeId = toSafeId(u.id);
+    const data: Record<string, unknown> = {
+      id: safeId,
+      username: clampStr(u.username.toLowerCase(), 32),
+      email: clampStr(u.email.toLowerCase(), 160),
+      fullName: clampStr(u.fullName, 80, u.username),
+      role: u.role === 'staff' ? 'staff' : 'customer',
+      passwordHash: u.passwordHash,
+      salt: u.salt,
+      active: Boolean(u.active),
+      createdAt: clampStr(u.createdAt, 64, new Date().toISOString()),
+      updatedAt: serverTimestamp(),
+    };
+    if (u.createdBy) data.createdBy = clampStr(u.createdBy, 64);
+    if (u.role === 'staff' && Array.isArray(u.permissions)) {
+      data.permissions = u.permissions.slice(0, 16);
+    }
+    if (u.rightsProfileName) data.rightsProfileName = clampStr(u.rightsProfileName, 64);
+    writes.push({
+      ref: doc(db, 'adminAuthVault', 'directory', 'users', safeId),
+      data,
+    });
+  }
+
+  for (const p of snapshot.rightsProfiles.slice(0, 100)) {
+    const safeId = toSafeId(p.id);
+    if (!Array.isArray(p.permissions) || p.permissions.length === 0) continue;
+    writes.push({
+      ref: doc(db, 'adminAuthVault', 'directory', 'rightsProfiles', safeId),
+      data: {
+        id: safeId,
+        name: clampStr(p.name, 64),
+        description: clampStr(p.description, 180),
+        permissions: p.permissions.slice(0, 16),
+        updatedAt: serverTimestamp(),
+      },
+    });
+  }
+
+  if (writes.length === 0) return 0;
+
+  try {
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < writes.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      for (const w of writes.slice(i, i + CHUNK_SIZE)) {
+        batch.set(w.ref, w.data);
+      }
+      await batch.commit();
+    }
+    return writes.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'adminAuthVault');
+  }
+}
+
+export async function deleteStaffBackupFromFirestore(staffId: string): Promise<void> {
+  if (!isVerifiedOwner()) return;
+  const safeId = toSafeId(staffId);
+  const path = `adminAuthVault/directory/users/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'adminAuthVault', 'directory', 'users', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteRightsProfileBackupFromFirestore(profileId: string): Promise<void> {
+  if (!isVerifiedOwner()) return;
+  const safeId = toSafeId(profileId);
+  const path = `adminAuthVault/directory/rightsProfiles/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'adminAuthVault', 'directory', 'rightsProfiles', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

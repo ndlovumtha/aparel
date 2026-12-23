@@ -9,6 +9,7 @@ import {
   signupCustomer,
 } from '../services/authApi';
 import type { SessionAccount } from '../types/store';
+import { isVerifiedOwnerUser, runOwnerAuthVaultSync } from '../utils/authVaultSync';
 import {
   X,
   Lock,
@@ -39,7 +40,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [mode, setMode] = useState<'login' | 'signup' | 'claim_superuser'>(initialMode);
   const [bootstrapStatus, setBootstrapStatus] = useState<BootstrapStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isRestoringVault, setIsRestoringVault] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   // Login form
@@ -61,6 +64,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
+    setNotice(null);
     setMode(initialMode);
     getAuthBootstrapStatus()
       .then((status) => {
@@ -159,6 +163,50 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const handleRestoreSavedAccounts = async () => {
+    setError(null);
+    setNotice(null);
+    setIsRestoringVault(true);
+    try {
+      let targetUser = auth.currentUser;
+      if (!isVerifiedOwnerUser(targetUser)) {
+        const res = await signInWithPopup(auth, googleProvider);
+        targetUser = res.user;
+        onGoogleLoginSuccess?.(res.user);
+      }
+      if (!isVerifiedOwnerUser(targetUser)) {
+        setError('Please sign in with the verified store owner Google account to restore saved accounts.');
+        return;
+      }
+      const summary = await runOwnerAuthVaultSync(targetUser);
+      const freshStatus = await getAuthBootstrapStatus();
+      setBootstrapStatus(freshStatus);
+      if (summary.restoredSuperuser || summary.hasSuperuserInCloud) {
+        const parts: string[] = [];
+        if (summary.restoredSuperuser) parts.push('superuser');
+        if (summary.restoredUsers > 0) parts.push(`${summary.restoredUsers} account(s)`);
+        if (summary.restoredProfiles > 0) parts.push(`${summary.restoredProfiles} rights profile(s)`);
+        setNotice(
+          parts.length > 0
+            ? `Restored ${parts.join(', ')} from Cloud Firestore. You can now log in with your existing password.`
+            : 'Saved accounts are already restored and up to date. Log in with your existing password.'
+        );
+        setMode('login');
+      } else {
+        setNotice(
+          'No saved superuser backup was found in Cloud Firestore yet. Initialize the superuser once below and it will be saved automatically.'
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Unable to restore saved accounts.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setError(msg);
+      }
+    } finally {
+      setIsRestoringVault(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-[#0B1B3B]/70 backdrop-blur-md flex items-center justify-center p-4">
       <div
@@ -246,6 +294,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
           )}
 
+          {notice && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs font-mono flex items-start gap-2">
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+              <span>{notice}</span>
+            </div>
+          )}
+
           {mode === 'login' && (
             <form onSubmit={handleLoginSubmit} className="space-y-4 text-xs">
               <div>
@@ -330,7 +385,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     }}
                     className="text-[11px] font-mono font-semibold text-[#D62328] hover:underline cursor-pointer"
                   >
-                    First-Run Setup: Initialize Superuser (@{bootstrapStatus.suggestedUsername})
+                    Restore Saved Accounts or Initialize Superuser (@{bootstrapStatus.suggestedUsername})
                   </button>
                 </div>
               )}
@@ -429,10 +484,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
           {mode === 'claim_superuser' && (
             <form onSubmit={handleClaimSuperuserSubmit} className="space-y-4 text-xs">
+              <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-xl space-y-2.5">
+                <div className="text-[11px] text-[#0B1B3B] leading-relaxed">
+                  <strong>Already set up before?</strong> Restore your saved superuser, staff accounts,
+                  customer accounts, and hashed credentials from Cloud Firestore instead of re-initializing.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRestoreSavedAccounts()}
+                  disabled={isRestoringVault || isSubmitting}
+                  className="w-full py-2.5 bg-[#0B1B3B] hover:bg-[#D62328] text-white font-bold uppercase tracking-wider text-[11px] rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>
+                    {isRestoringVault ? 'Restoring Saved Accounts...' : 'Restore Saved Accounts with Google'}
+                  </span>
+                </button>
+              </div>
+
               <div className="p-3 bg-[#F6F8FC] border border-slate-200 rounded-xl text-slate-600 leading-relaxed text-[11px]">
-                Set the initial password for the Superuser operations account (
+                First time setting up? Set the initial password for the Superuser operations account (
                 <span className="font-mono font-bold text-[#D62328]">@{claimUsername}</span>). Once claimed,
-                this setup locks permanently and grants staff provisioning privileges.
+                this setup locks permanently and automatically backs up to Cloud Firestore when you sign in as owner.
               </div>
 
               <div>

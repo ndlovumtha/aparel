@@ -71,6 +71,7 @@ export const MYSQL_SYNC_TABLES = [
   'orders',
   'order_shipping',
   'order_tracking',
+  'invoices',
   'paynow_transactions',
   'sync_logs',
   'woo_product_links',
@@ -183,6 +184,40 @@ export const MYSQL_SCHEMA_DDL: readonly string[] = [
   \`checkpoints_json\` LONGTEXT NOT NULL,
   PRIMARY KEY (\`order_number\`),
   CONSTRAINT \`fk_order_tracking_order\` FOREIGN KEY (\`order_number\`) REFERENCES \`orders\` (\`order_number\`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  `CREATE TABLE IF NOT EXISTS \`invoices\` (
+  \`invoice_number\` VARCHAR(64) NOT NULL,
+  \`order_number\` VARCHAR(64) NOT NULL,
+  \`user_id\` VARCHAR(128) NOT NULL,
+  \`order_ref\` VARCHAR(128) NOT NULL,
+  \`issue_date\` VARCHAR(64) NOT NULL,
+  \`store_name\` VARCHAR(191) NOT NULL,
+  \`currency\` VARCHAR(16) NOT NULL,
+  \`customer_name\` VARCHAR(191) NOT NULL,
+  \`destination\` VARCHAR(191) NOT NULL,
+  \`items_json\` LONGTEXT NOT NULL,
+  \`shipping_method\` VARCHAR(32) NOT NULL,
+  \`payment_method\` VARCHAR(32) NOT NULL,
+  \`discount_code\` VARCHAR(64) NULL,
+  \`discount_percentage\` DOUBLE NULL,
+  \`tax_rate_percent\` DOUBLE NULL,
+  \`subtotal\` DOUBLE NOT NULL,
+  \`discount_amount\` DOUBLE NOT NULL,
+  \`shipping_amount\` DOUBLE NOT NULL,
+  \`tax_amount\` DOUBLE NOT NULL,
+  \`total\` DOUBLE NOT NULL,
+  \`estimated_delivery\` VARCHAR(64) NOT NULL,
+  \`payment_status\` VARCHAR(32) NOT NULL,
+  \`order_status\` VARCHAR(64) NOT NULL,
+  \`dispatch_courier\` VARCHAR(120) NULL,
+  \`tracking_number\` VARCHAR(120) NULL,
+  \`created_at_millis\` BIGINT NOT NULL,
+  \`updated_at_millis\` BIGINT NOT NULL,
+  PRIMARY KEY (\`invoice_number\`),
+  UNIQUE KEY \`uq_invoices_order_number\` (\`order_number\`),
+  KEY \`idx_invoices_user_id\` (\`user_id\`),
+  CONSTRAINT \`fk_invoices_order\` FOREIGN KEY (\`order_number\`) REFERENCES \`orders\` (\`order_number\`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
   `CREATE TABLE IF NOT EXISTS \`paynow_transactions\` (
@@ -812,6 +847,38 @@ export async function testMysqlConnection(): Promise<{
       message: lastError,
       mysql: getMysqlStatus(),
     };
+  }
+}
+
+export async function clearMysqlTablesAndRecreateSchema(): Promise<boolean> {
+  const activePool = await connectMysqlPool();
+  if (!activePool) return false;
+
+  await flushMysqlQueue();
+  const conn = await activePool.getConnection();
+  try {
+    await conn.query('SET FOREIGN_KEY_CHECKS = 0');
+    for (const table of [...MYSQL_SYNC_TABLES].reverse()) {
+      await conn.query(`DROP TABLE IF EXISTS \`${table}\``);
+    }
+    for (const ddl of MYSQL_SCHEMA_DDL) {
+      await conn.query(ddl);
+    }
+    statusState = 'connected';
+    lastSyncedAt = new Date().toISOString();
+    lastError = null;
+    return true;
+  } catch (err) {
+    statusState = 'error';
+    lastError = sanitizeErrorMessage(err);
+    throw new Error(`Failed resetting MySQL schema: ${lastError}`);
+  } finally {
+    try {
+      await conn.query('SET FOREIGN_KEY_CHECKS = 1');
+    } catch {
+      // Ignore cleanup error
+    }
+    conn.release();
   }
 }
 

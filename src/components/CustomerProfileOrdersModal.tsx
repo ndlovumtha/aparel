@@ -9,11 +9,18 @@ import {
 import {
   subscribeToCustomerOrders,
   getOrderShippingDetailsFromFirestore,
+  getInvoiceByOrderNumberFromFirestore,
 } from '../services/firestore';
 import {
   fetchMyServerOrdersApi,
   fetchOrderShippingOnServerApi,
+  fetchOrderInvoiceOnServerApi,
 } from '../services/authApi';
+import {
+  buildInvoiceFromOrderRecord,
+  buildInvoiceFromPersistedInvoice,
+  downloadSalesOrderInvoicePdf,
+} from '../utils/invoicePdf';
 import {
   X,
   User as UserIcon,
@@ -31,6 +38,7 @@ import {
   ShoppingBag,
   AlertTriangle,
   LogIn,
+  Download,
 } from 'lucide-react';
 
 interface CustomerProfileOrdersModalProps {
@@ -70,6 +78,7 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
     Record<string, OrderPrivateShippingInfo | null>
   >({});
   const [loadingShippingFor, setLoadingShippingFor] = useState<string | null>(null);
+  const [downloadingInvoiceFor, setDownloadingInvoiceFor] = useState<string | null>(null);
 
   const isFirebaseVerified = Boolean(currentUser && currentUser.emailVerified);
   const isAuthenticated = Boolean(sessionAccount || isFirebaseVerified);
@@ -90,19 +99,26 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
   }, [isOpen, isFirebaseVerified, currentUser]);
 
   useEffect(() => {
-    if (!isOpen || !sessionAccount || !authToken) {
+    if (!isOpen || (!sessionAccount && !isFirebaseVerified)) {
       setServerOrders([]);
       return;
     }
 
     let cancelled = false;
     setIsLoading(true);
-    fetchMyServerOrdersApi(authToken)
-      .then((res) => {
-        if (!cancelled) {
-          setServerOrders(res.orders || []);
-        }
-      })
+    const loadServerOrders = async () => {
+      let token = authToken;
+      if (!token && currentUser) {
+        token = await currentUser.getIdToken();
+      }
+      if (!token) return;
+      const res = await fetchMyServerOrdersApi(token);
+      if (!cancelled) {
+        setServerOrders(res.orders || []);
+      }
+    };
+
+    loadServerOrders()
       .catch((err) => {
         console.warn('Could not load account orders:', err);
       })
@@ -113,7 +129,7 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
     return () => {
       cancelled = true;
     };
-  }, [isOpen, sessionAccount, authToken]);
+  }, [isOpen, sessionAccount, authToken, isFirebaseVerified, currentUser]);
 
   const orders: CustomerOrderRecord[] = React.useMemo(() => {
     const map = new Map<string, CustomerOrderRecord>();
@@ -137,16 +153,24 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
     setLoadingShippingFor(expandedOrder);
 
     const loadShipping = async (): Promise<OrderPrivateShippingInfo | null> => {
-      if (targetOrder?.source === 'server' && authToken) {
-        const srv = await fetchOrderShippingOnServerApi(authToken, expandedOrder);
+      let token = authToken;
+      if (!token && currentUser) {
+        try {
+          token = await currentUser.getIdToken();
+        } catch {
+          token = null;
+        }
+      }
+      if (targetOrder?.source === 'server' && token) {
+        const srv = await fetchOrderShippingOnServerApi(token, expandedOrder);
         return srv.shipping;
       }
       if (isFirebaseVerified) {
         const fsInfo = await getOrderShippingDetailsFromFirestore(expandedOrder);
         if (fsInfo) return fsInfo;
       }
-      if (authToken) {
-        const srv = await fetchOrderShippingOnServerApi(authToken, expandedOrder);
+      if (token) {
+        const srv = await fetchOrderShippingOnServerApi(token, expandedOrder);
         return srv.shipping;
       }
       return null;
@@ -168,7 +192,7 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
     return () => {
       cancelled = true;
     };
-  }, [isOpen, expandedOrder, isAuthenticated, isFirebaseVerified, authToken, orders, shippingByOrder]);
+  }, [isOpen, expandedOrder, isAuthenticated, isFirebaseVerified, authToken, currentUser, orders, shippingByOrder]);
 
   if (!isOpen) return null;
 
@@ -196,6 +220,60 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
       setExpandedOrder(null);
     } catch (err) {
       console.error('Sign out failed:', err);
+    }
+  };
+
+  const handleDownloadInvoice = async (order: CustomerOrderRecord) => {
+    setDownloadingInvoiceFor(order.orderNumber);
+    try {
+      let token = authToken;
+      if (!token && currentUser) {
+        try {
+          token = await currentUser.getIdToken();
+        } catch {
+          token = null;
+        }
+      }
+      if (order.source === 'server' && token) {
+        const res = await fetchOrderInvoiceOnServerApi(token, order.orderNumber);
+        await downloadSalesOrderInvoicePdf(
+          buildInvoiceFromPersistedInvoice(res.invoice, res.shipping)
+        );
+        return;
+      }
+
+      let shipping = shippingByOrder[order.orderNumber] ?? null;
+      if (!shipping && isFirebaseVerified) {
+        shipping = await getOrderShippingDetailsFromFirestore(order.orderNumber);
+      }
+
+      if (isFirebaseVerified) {
+        const fsInvoice = await getInvoiceByOrderNumberFromFirestore(order.orderNumber);
+        if (fsInvoice) {
+          await downloadSalesOrderInvoicePdf(
+            buildInvoiceFromPersistedInvoice(fsInvoice, shipping)
+          );
+          return;
+        }
+      }
+
+      if (token) {
+        try {
+          const res = await fetchOrderInvoiceOnServerApi(token, order.orderNumber);
+          await downloadSalesOrderInvoicePdf(
+            buildInvoiceFromPersistedInvoice(res.invoice, res.shipping || shipping)
+          );
+          return;
+        } catch {
+          // Fall back to constructing PDF from order record
+        }
+      }
+
+      await downloadSalesOrderInvoicePdf(buildInvoiceFromOrderRecord(order, shipping));
+    } catch (err) {
+      console.error('Invoice PDF download failed:', err);
+    } finally {
+      setDownloadingInvoiceFor(null);
     }
   };
 
@@ -662,19 +740,34 @@ export const CustomerProfileOrdersModal: React.FC<CustomerProfileOrdersModalProp
 
                             <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
                               <span className="text-[11px] font-mono text-slate-500">
-                                Order Ref: {order.orderRef}
+                                Invoice #{order.invoiceNumber || `INV-${order.orderNumber.replace(/^OF-/i, '')}`} · Ref: {order.orderRef}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onClose();
-                                  onTrackOrder(order.orderNumber);
-                                }}
-                                className="px-5 py-2 bg-[#D62328] hover:bg-[#B31B20] text-white font-bold uppercase tracking-wider text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <Truck className="w-3.5 h-3.5" />
-                                <span>Track Live Shipment</span>
-                              </button>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={downloadingInvoiceFor === order.orderNumber}
+                                  onClick={() => handleDownloadInvoice(order)}
+                                  className="px-4 py-2 border border-slate-200 bg-white hover:border-[#0B1B3B] text-[#0B1B3B] disabled:opacity-60 font-bold uppercase tracking-wider text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>
+                                    {downloadingInvoiceFor === order.orderNumber
+                                      ? 'Generating...'
+                                      : 'Download Invoice'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onClose();
+                                    onTrackOrder(order.orderNumber);
+                                  }}
+                                  className="px-5 py-2 bg-[#D62328] hover:bg-[#B31B20] text-white font-bold uppercase tracking-wider text-xs rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Truck className="w-3.5 h-3.5" />
+                                  <span>Track Live Shipment</span>
+                                </button>
+                              </div>
                             </div>
                           </div>
                         )}

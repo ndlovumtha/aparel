@@ -12,6 +12,7 @@ import type {
   PaynowStatusResult,
   Product,
   RightsProfileDefinition,
+  SalesInvoiceRecord,
   SessionAccount,
   ShipmentTrackingRecord,
   StaffMemberSummary,
@@ -139,6 +140,69 @@ export function loginWithCredentials(params: {
 
 export function logoutSession(token: string): Promise<{ ok: boolean }> {
   return apiJson('/api/auth/logout', { method: 'POST' }, token);
+}
+
+// ================= OWNER-ONLY AUTH VAULT BACKUP & RESTORE =================
+
+export interface AuthSuperuserBackup {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  passwordHash: string;
+  salt: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface AuthUserBackup {
+  id: string;
+  username: string;
+  email: string;
+  fullName: string;
+  role: 'staff' | 'customer';
+  passwordHash: string;
+  salt: string;
+  active: boolean;
+  createdAt: string;
+  createdBy?: string;
+  permissions?: StaffPermission[];
+  rightsProfileName?: string;
+}
+
+export interface RightsProfileBackup {
+  id: string;
+  name: string;
+  description: string;
+  permissions: StaffPermission[];
+}
+
+export interface AuthVaultSnapshot {
+  superuser: AuthSuperuserBackup | null;
+  users: AuthUserBackup[];
+  rightsProfiles: RightsProfileBackup[];
+}
+
+export interface AuthVaultRestoreResult {
+  restoredSuperuser: boolean;
+  restoredUsers: number;
+  restoredProfiles: number;
+  bootstrapStatus: BootstrapStatus;
+}
+
+export function exportAuthVaultApi(firebaseIdToken: string): Promise<AuthVaultSnapshot> {
+  return apiJson<AuthVaultSnapshot>('/api/admin/auth-vault/export', {}, firebaseIdToken);
+}
+
+export function restoreAuthVaultApi(
+  firebaseIdToken: string,
+  payload: AuthVaultSnapshot
+): Promise<AuthVaultRestoreResult> {
+  return apiJson<AuthVaultRestoreResult>(
+    '/api/admin/auth-vault/restore',
+    { method: 'POST', body: JSON.stringify(payload) },
+    firebaseIdToken
+  );
 }
 
 // ================= STAFF & USER RIGHTS PROFILES (SUPERUSER ONLY) =================
@@ -375,6 +439,13 @@ export function fetchOrderShippingOnServerApi(
   return apiJson(`/api/orders/${encodeURIComponent(orderNumber)}/shipping`, {}, token);
 }
 
+export function fetchOrderInvoiceOnServerApi(
+  token: string,
+  orderNumber: string
+): Promise<{ invoice: SalesInvoiceRecord; shipping: OrderPrivateShippingInfo }> {
+  return apiJson(`/api/orders/${encodeURIComponent(orderNumber)}/invoice`, {}, token);
+}
+
 export async function fetchOrderTrackingOnServerApi(
   orderNumber: string
 ): Promise<ShipmentTrackingRecord | null> {
@@ -548,6 +619,7 @@ export interface ServerDatabaseStats {
     productPatches: number;
     deletedProducts: number;
     orders: number;
+    invoices: number;
     stockAlarms: number;
     paynowTransactions: number;
     syncLogs: number;
@@ -661,6 +733,28 @@ export function clearMysqlConnectionStringApi(
   return apiJson(
     '/api/store/database/mysql/connection',
     { method: 'POST', body: JSON.stringify({ action: 'clear' }) },
+    token
+  );
+}
+
+export function resetServerDatabaseApi(
+  token: string,
+  options?: { preserveAccounts?: boolean }
+): Promise<{
+  ok: boolean;
+  mysqlReset: boolean;
+  message: string;
+  stats: ServerDatabaseStats;
+}> {
+  return apiJson(
+    '/api/store/database/reset',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        confirm: 'RESET',
+        preserveAccounts: options?.preserveAccounts !== false,
+      }),
+    },
     token
   );
 }

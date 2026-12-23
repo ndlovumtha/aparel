@@ -327,6 +327,7 @@ export type OrderStatus = 'Confirmed' | 'Preparing Shipment' | 'Dispatched' | 'D
 
 export interface ConfirmedOrder {
   orderNumber: string;
+  invoiceNumber?: string;
   orderRef: string;
   date: string;
   items: CartItem[];
@@ -525,6 +526,7 @@ export interface CustomerOrderItem {
 
 export interface CustomerOrderRecord {
   orderNumber: string;
+  invoiceNumber?: string;
   userId: string;
   orderRef: string;
   date: string;
@@ -561,4 +563,43 @@ export interface OrderPrivateShippingInfo {
   postalCode: string;
   country: string;
   phone: string;
+}
+
+export interface SalesInvoiceItem {
+  title: string;
+  size: string;
+  color?: string;
+  quantity: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+export interface SalesInvoiceRecord {
+  invoiceNumber: string;
+  orderNumber: string;
+  userId: string;
+  orderRef: string;
+  issueDate: string;
+  storeName: string;
+  currency: 'USD' | 'EUR' | 'GBP';
+  customerName: string;
+  destination: string;
+  items: SalesInvoiceItem[];
+  shippingMethod: 'express' | 'standard';
+  paymentMethod: 'card' | 'offside_vault' | 'apple_pay' | 'paynow';
+  discountCode?: string;
+  discountPercentage?: number;
+  taxRatePercent?: number;
+  subtotal: number;
+  discountAmount: number;
+  shippingAmount: number;
+  taxAmount: number;
+  total: number;
+  estimatedDelivery: string;
+  paymentStatus: 'PAID' | 'PENDING' | 'REFUNDED';
+  orderStatus: OrderStatus;
+  dispatchCourier?: string;
+  trackingNumber?: string;
+  createdAtMillis: number;
+  updatedAtMillis: number;
 }

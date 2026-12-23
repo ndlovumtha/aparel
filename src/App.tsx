@@ -24,30 +24,7 @@ import {
   saveLocalCommerceConfig,
   appendCommerceLog,
 } from './services/ecommerce';
-import {
-  checkIsUserAdmin,
-  subscribeToProducts,
-  seedDatabaseIfEmptyAsAdmin,
-  createProductInFirestore,
-  updateProductStockInFirestore,
-  updateProductVariantsAndStockInFirestore,
-  batchRestockLowItemsInFirestore,
-  applyFlashPriceSyncInFirestore,
-  deleteProductInFirestore,
-  subscribeToStockAlarms,
-  sendStockAlarmInFirestore,
-  acknowledgeStockAlarmInFirestore,
-  deleteStockAlarmInFirestore,
-  subscribeToAllOrdersForAdmin,
-  dispatchOrderFromAdminInFirestore,
-  subscribeToCommerceConfig,
-  saveCommerceConfigInFirestore,
-  subscribeToSyncLogs,
-  appendSyncLogInFirestore,
-  createOrderInFirestore,
-  syncServerCatalogToFirestoreAsAdmin,
-  removeLegacySampleProductsFromFirestoreAsAdmin,
-} from './services/firestore';
+import { checkIsUserAdmin } from './services/firestore';
 import {
   PublicStoreOverlay,
   acknowledgeAlarmOnServerApi,
@@ -87,7 +64,6 @@ import { Zap } from 'lucide-react';
 const CART_STORAGE_KEY = 'offside_apparel_cart';
 
 export default function App() {
-  const [baseProducts, setBaseProducts] = useState<Product[]>([]);
   const [storeOverlay, setStoreOverlay] = useState<PublicStoreOverlay>({
     createdProducts: [],
     productPatches: {},
@@ -98,11 +74,8 @@ export default function App() {
     getLocalCommerceConfig()
   );
   const [serverCommerceConfig, setServerCommerceConfig] = useState<StoreCommerceConfig | null>(null);
-  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>(INITIAL_COMMERCE_LOGS);
   const [serverSyncLogs, setServerSyncLogs] = useState<SyncLogEntry[]>([]);
-  const [firestoreAdminOrders, setFirestoreAdminOrders] = useState<CustomerOrderRecord[]>([]);
   const [serverAdminOrders, setServerAdminOrders] = useState<CustomerOrderRecord[]>([]);
-  const [firestoreAlarms, setFirestoreAlarms] = useState<StockAlarm[]>([]);
   const [serverAlarms, setServerAlarms] = useState<StockAlarm[]>([]);
 
   // Firebase Auth & Custom Session Auth (token held strictly in React memory)
@@ -151,10 +124,10 @@ export default function App() {
   const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Merge Firestore/initial catalog with persistent server overlay and enforce 4 categories
+  // MySQL / Server SQLite vault is the primary source of truth for storefront products.
   const products = useMemo<Product[]>(() => {
     const deletedSet = new Set(storeOverlay.deletedProductIds);
-    const mergedBase = baseProducts
+    const createdVisible = storeOverlay.createdProducts
       .filter((p) => !deletedSet.has(p.id))
       .map((p) => {
         const patch = storeOverlay.productPatches[p.id];
@@ -173,43 +146,31 @@ export default function App() {
           inStock: totalQty > 0,
         };
       });
-
-    const createdVisible = storeOverlay.createdProducts
-      .filter((p) => !deletedSet.has(p.id))
-      .map((p) => ({
-        ...p,
-        category: normalizeProductCategory(p.category),
-      }));
     const seenIds = new Set<string>();
     const combined: Product[] = [];
-    for (const p of [...createdVisible, ...mergedBase]) {
+    for (const p of createdVisible) {
       if (!p.id || seenIds.has(p.id)) continue;
       seenIds.add(p.id);
       combined.push(p);
     }
     return combined;
-  }, [baseProducts, storeOverlay]);
+  }, [storeOverlay]);
 
   const combinedOrders = useMemo<CustomerOrderRecord[]>(() => {
-    const map = new Map<string, CustomerOrderRecord>();
-    for (const o of firestoreAdminOrders) map.set(o.orderNumber, { ...o, source: 'firestore' });
-    for (const o of serverAdminOrders) map.set(o.orderNumber, { ...o, source: 'server' });
-    return Array.from(map.values()).sort((a, b) => b.createdAtMillis - a.createdAtMillis);
-  }, [firestoreAdminOrders, serverAdminOrders]);
+    return [...serverAdminOrders]
+      .map((o) => ({ ...o, source: 'server' as const }))
+      .sort((a, b) => b.createdAtMillis - a.createdAtMillis);
+  }, [serverAdminOrders]);
 
   const combinedAlarms = useMemo<StockAlarm[]>(() => {
-    const map = new Map<string, StockAlarm>();
-    for (const a of firestoreAlarms) map.set(a.id, a);
-    for (const a of serverAlarms) map.set(a.id, a);
-    return Array.from(map.values()).sort((a, b) => b.createdAtMillis - a.createdAtMillis);
-  }, [firestoreAlarms, serverAlarms]);
+    return [...serverAlarms].sort((a, b) => b.createdAtMillis - a.createdAtMillis);
+  }, [serverAlarms]);
 
   const activeCommerceConfig =
     serverCommerceConfig || storeOverlay.commerceConfig || commerceConfig;
   const activeSyncLogs = useMemo(() => {
-    const list = [...serverSyncLogs, ...syncLogs];
-    return list.length > 0 ? list.slice(0, 40) : INITIAL_COMMERCE_LOGS;
-  }, [serverSyncLogs, syncLogs]);
+    return serverSyncLogs.length > 0 ? serverSyncLogs.slice(0, 40) : INITIAL_COMMERCE_LOGS;
+  }, [serverSyncLogs]);
 
   // Persist cart to localStorage
   useEffect(() => {
@@ -379,7 +340,7 @@ export default function App() {
     refreshServerOperations(authToken);
   }, [isCustomOpsUser, authToken, refreshServerOperations]);
 
-  // Listen to Firebase Auth state and seed Firestore if Admin signs in
+  // Listen to Firebase Auth state (used for Google Sign-In alongside custom MySQL accounts)
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       setCurrentUser(user);
@@ -387,10 +348,6 @@ export default function App() {
         try {
           const isAdmin = await checkIsUserAdmin(user);
           setIsFirebaseAdmin(isAdmin);
-          if (isAdmin) {
-            await seedDatabaseIfEmptyAsAdmin();
-            await removeLegacySampleProductsFromFirestoreAsAdmin();
-          }
         } catch (err) {
           console.error('Admin verification check error:', err);
           setIsFirebaseAdmin(false);
@@ -401,62 +358,6 @@ export default function App() {
     });
     return () => unsubAuth();
   }, []);
-
-  // Subscribe to public Storefront Products collection in Firestore
-  useEffect(() => {
-    const unsubProducts = subscribeToProducts((dbProducts) => {
-      setBaseProducts(dbProducts);
-    });
-    return () => {
-      unsubProducts();
-    };
-  }, []);
-
-  // Subscribe to Firestore Admin-only streams when Firebase Admin is signed in
-  useEffect(() => {
-    if (!isFirebaseAdmin) {
-      setCommerceConfig(getLocalCommerceConfig());
-      setSyncLogs(INITIAL_COMMERCE_LOGS);
-      setFirestoreAdminOrders([]);
-      setFirestoreAlarms([]);
-      return;
-    }
-
-    const unsubCommerce = subscribeToCommerceConfig((cfg) => {
-      setCommerceConfig(cfg);
-      saveLocalCommerceConfig(cfg);
-    });
-    const unsubLogs = subscribeToSyncLogs((logs) => {
-      if (logs.length > 0) setSyncLogs(logs);
-    });
-    const unsubAlarms = subscribeToStockAlarms((alarms) => {
-      setFirestoreAlarms(alarms);
-    });
-    const unsubOrders = subscribeToAllOrdersForAdmin((ordersList) => {
-      setFirestoreAdminOrders(ordersList);
-    });
-
-    return () => {
-      unsubCommerce();
-      unsubLogs();
-      unsubAlarms();
-      unsubOrders();
-    };
-  }, [isFirebaseAdmin]);
-
-  // Keep Firestore products synchronized with any server/WooCommerce products when Admin is active
-  const hasSyncedCatalogRef = React.useRef(false);
-  useEffect(() => {
-    if (!isFirebaseAdmin) {
-      hasSyncedCatalogRef.current = false;
-      return;
-    }
-    if (hasSyncedCatalogRef.current || storeOverlay.createdProducts.length === 0) return;
-    hasSyncedCatalogRef.current = true;
-    void syncServerCatalogToFirestoreAsAdmin(storeOverlay.createdProducts).catch(() => {
-      hasSyncedCatalogRef.current = false;
-    });
-  }, [isFirebaseAdmin, storeOverlay.createdProducts]);
 
   // Toast notification helper
   const showToast = (message: string) => {
@@ -570,7 +471,7 @@ export default function App() {
     setCart((prev) => prev.filter((item) => item.id !== id));
   };
 
-  // Operations Actions (Server API for Superuser/Staff + Firestore when Google Admin active)
+  // Operations Actions (MySQL / Server API primary)
   const handleBatchRestock = async (incrementAmount: number = 20) => {
     let count = 0;
     if (isCustomOpsUser && authToken) {
@@ -592,28 +493,25 @@ export default function App() {
       }
       await refreshServerOperations(authToken);
     }
-    if (isFirebaseAdmin) {
-      const fsCount = await batchRestockLowItemsInFirestore(products, incrementAmount);
-      count = Math.max(count, fsCount);
-    }
     showToast(
       count > 0
         ? `Batch restocked ${count} below-floor SKUs (+${incrementAmount} units)`
-        : 'All SKUs are above stock floor thresholds'
+        : authToken
+          ? 'All SKUs are above stock floor thresholds'
+          : 'Sign in with a Superuser or Staff account to modify stock in MySQL.'
     );
   };
 
   const handleCreateProduct = async (
     newProductData: Omit<Product, 'id' | 'skuCode' | 'handle'>
   ) => {
-    if (isCustomOpsUser && authToken) {
-      const res = await createProductOnServerApi(authToken, newProductData);
-      setStoreOverlay(res.overlay);
-      await refreshServerOperations(authToken);
+    if (!authToken) {
+      showToast('Sign in with a Superuser or Staff account to save products to MySQL.');
+      return;
     }
-    if (isFirebaseAdmin) {
-      await createProductInFirestore(newProductData);
-    }
+    const res = await createProductOnServerApi(authToken, newProductData);
+    setStoreOverlay(res.overlay);
+    await refreshServerOperations(authToken);
     showToast(`Created & published "${newProductData.title}"`);
   };
 
@@ -631,14 +529,13 @@ export default function App() {
       detailImage?: string;
     }
   ) => {
-    if (isCustomOpsUser && authToken) {
-      const res = await updateProductVariantsOnServerApi(authToken, product.id, product, updates);
-      setStoreOverlay(res.overlay);
-      await refreshServerOperations(authToken);
+    if (!authToken) {
+      showToast('Sign in with a Superuser or Staff account to update variants in MySQL.');
+      return;
     }
-    if (isFirebaseAdmin && !product.id.startsWith('offside-srv-')) {
-      await updateProductVariantsAndStockInFirestore(product, updates);
-    }
+    const res = await updateProductVariantsOnServerApi(authToken, product.id, product, updates);
+    setStoreOverlay(res.overlay);
+    await refreshServerOperations(authToken);
     showToast(`Saved variants & per-size stock for "${product.title}"`);
   };
 
@@ -653,35 +550,26 @@ export default function App() {
     recipientEmail: string;
     message: string;
   }) => {
-    if (isCustomOpsUser && authToken) {
-      await sendStockAlarmOnServerApi(authToken, params);
-      await refreshServerOperations(authToken);
+    if (!authToken) {
+      showToast('Sign in with a Superuser or Staff account to dispatch alarms.');
+      return;
     }
-    if (isFirebaseAdmin) {
-      await sendStockAlarmInFirestore(params);
-    }
+    await sendStockAlarmOnServerApi(authToken, params);
+    await refreshServerOperations(authToken);
     showToast(`Stock alarm dispatched to ${params.recipientEmail}`);
   };
 
   const handleAcknowledgeAlarm = async (alarmId: string) => {
-    if (isCustomOpsUser && authToken) {
-      await acknowledgeAlarmOnServerApi(authToken, alarmId);
-      await refreshServerOperations(authToken);
-    }
-    if (isFirebaseAdmin) {
-      await acknowledgeStockAlarmInFirestore(alarmId);
-    }
+    if (!authToken) return;
+    await acknowledgeAlarmOnServerApi(authToken, alarmId);
+    await refreshServerOperations(authToken);
     showToast('Stock alarm acknowledged');
   };
 
   const handleDeleteAlarm = async (alarmId: string) => {
-    if (isCustomOpsUser && authToken) {
-      await deleteAlarmOnServerApi(authToken, alarmId);
-      await refreshServerOperations(authToken);
-    }
-    if (isFirebaseAdmin) {
-      await deleteStockAlarmInFirestore(alarmId);
-    }
+    if (!authToken) return;
+    await deleteAlarmOnServerApi(authToken, alarmId);
+    await refreshServerOperations(authToken);
     showToast('Stock alarm dismissed');
   };
 
@@ -693,39 +581,31 @@ export default function App() {
     dispatchNotes?: string;
     deductStock: boolean;
   }) => {
-    if (params.order.source === 'server' || (isCustomOpsUser && authToken)) {
-      if (authToken && params.order.source === 'server') {
-        await dispatchOrderOnServerApi(authToken, {
-          orderNumber: params.order.orderNumber,
-          nextStatus: params.nextStatus,
-          courier: params.courier,
-          trackingNumber: params.trackingNumber,
-          dispatchNotes: params.dispatchNotes,
-          deductStock: params.deductStock,
-          products,
-        });
-        await refreshServerOperations(authToken);
-      }
+    if (!authToken) {
+      showToast('Sign in with a Superuser or Staff account to dispatch orders in MySQL.');
+      return;
     }
-    if (isFirebaseAdmin && params.order.source !== 'server') {
-      await dispatchOrderFromAdminInFirestore({
-        ...params,
-        products,
-      });
-    }
+    await dispatchOrderOnServerApi(authToken, {
+      orderNumber: params.order.orderNumber,
+      nextStatus: params.nextStatus,
+      courier: params.courier,
+      trackingNumber: params.trackingNumber,
+      dispatchNotes: params.dispatchNotes,
+      deductStock: params.deductStock,
+      products,
+    });
+    await refreshServerOperations(authToken);
     showToast(`Order #${params.order.orderNumber} updated to "${params.nextStatus}"`);
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    const prod = products.find((p) => p.id === productId);
-    if (isCustomOpsUser && authToken) {
-      const res = await deleteProductOnServerApi(authToken, productId);
-      setStoreOverlay(res.overlay);
-      await refreshServerOperations(authToken);
+    if (!authToken) {
+      showToast('Sign in with a Superuser or Staff account to delete products from MySQL.');
+      return;
     }
-    if (isFirebaseAdmin && !productId.startsWith('offside-srv-')) {
-      await deleteProductInFirestore(productId, prod?.title);
-    }
+    const res = await deleteProductOnServerApi(authToken, productId);
+    setStoreOverlay(res.overlay);
+    await refreshServerOperations(authToken);
     showToast('Product removed from catalog');
   };
 
@@ -762,15 +642,6 @@ export default function App() {
       saveLocalCommerceConfig(updatedCfg);
       setCommerceConfig(updatedCfg);
 
-      if (isFirebaseAdmin) {
-        await saveCommerceConfigInFirestore(updatedCfg);
-        await appendSyncLogInFirestore({
-          event: 'INTERNAL_CATALOG_AUDIT',
-          details: `Audited ${products.length} internal catalog SKUs (${belowFloor.length} floor/stockout alerts detected).`,
-          status: belowFloor.length > 0 ? 'warning' : 'success',
-        });
-      }
-
       const msg = `Catalog audit complete: ${products.length} SKUs verified, ${belowFloor.length} low-stock alerts.`;
       appendCommerceLog({
         event: 'INTERNAL_CATALOG_AUDIT',
@@ -797,79 +668,65 @@ export default function App() {
   ) => {
     const target = products.find((p) => p.id === productId) || products[0];
     if (!target) return;
+    if (!authToken) {
+      showToast('Sign in with a Superuser or Staff account to update promotions in MySQL.');
+      return;
+    }
 
     if (type === 'stock_adjust') {
-      const nextQty = Math.max(0, target.inventoryQuantity - 1);
-      if (isCustomOpsUser && authToken) {
-        const firstSz = target.sizes[0] || 'M';
-        const nextMap = { ...(target.stockBySize || {}) };
-        nextMap[firstSz] = Math.max(0, (nextMap[firstSz] ?? 1) - 1);
-        const res = await updateProductVariantsOnServerApi(authToken, target.id, target, {
-          stockBySize: nextMap,
-        });
-        setStoreOverlay(res.overlay);
-        await appendSyncLogOnServerApi(
-          authToken,
-          'INTERNAL_STOCK_ADJUSTMENT',
-          `Allocated 1 unit of ${target.title} (Size ${firstSz}) via internal commerce engine.`,
-          'info'
-        );
-        await refreshServerOperations(authToken);
-      }
-      if (isFirebaseAdmin && !target.id.startsWith('offside-srv-')) {
-        await updateProductStockInFirestore(target.id, nextQty, target);
-        await appendSyncLogInFirestore({
-          event: 'INTERNAL_STOCK_ADJUSTMENT',
-          details: `Allocated 1 unit of ${target.title} (${nextQty} remaining).`,
-          status: 'info',
-        });
-      }
+      const firstSz = target.sizes[0] || 'M';
+      const nextMap = { ...(target.stockBySize || {}) };
+      nextMap[firstSz] = Math.max(0, (nextMap[firstSz] ?? 1) - 1);
+      const res = await updateProductVariantsOnServerApi(authToken, target.id, target, {
+        stockBySize: nextMap,
+      });
+      setStoreOverlay(res.overlay);
+      await appendSyncLogOnServerApi(
+        authToken,
+        'INTERNAL_STOCK_ADJUSTMENT',
+        `Allocated 1 unit of ${target.title} (Size ${firstSz}) via MySQL commerce engine.`,
+        'info'
+      );
+      await refreshServerOperations(authToken);
       showToast(`Allocated 1 unit of ${target.title}`);
     } else if (type === 'flash_discount') {
       const newPrice = Math.max(1, Math.round(target.price * 0.95));
-      if (isCustomOpsUser && authToken) {
-        const res = await updateProductVariantsOnServerApi(authToken, target.id, target, {
-          price: newPrice,
-          compareAtPrice: target.price,
-        });
-        setStoreOverlay(res.overlay);
-        await appendSyncLogOnServerApi(
-          authToken,
-          'INTERNAL_FLASH_DISCOUNT',
-          `5% promotional markdown applied to ${target.title} ($${newPrice}).`,
-          'success'
-        );
-        await refreshServerOperations(authToken);
-      }
-      if (isFirebaseAdmin && !target.id.startsWith('offside-srv-')) {
-        await applyFlashPriceSyncInFirestore(target.id, target.price);
-      }
+      const res = await updateProductVariantsOnServerApi(authToken, target.id, target, {
+        price: newPrice,
+        compareAtPrice: target.price,
+      });
+      setStoreOverlay(res.overlay);
+      await appendSyncLogOnServerApi(
+        authToken,
+        'INTERNAL_FLASH_DISCOUNT',
+        `5% promotional markdown applied to ${target.title} ($${newPrice}).`,
+        'success'
+      );
+      await refreshServerOperations(authToken);
       showToast(`Applied 5% markdown to ${target.title} ($${newPrice})`);
     }
   };
 
-  // Process custom checkout (Server API for username/password accounts, Firestore for Google accounts)
+  // Process custom checkout directly against MySQL / Server API (for both custom & Google accounts)
   const handleProcessOrder = async (customer: CheckoutCustomerInfo): Promise<ConfirmedOrder> => {
-    if (sessionAccount && authToken) {
-      const res = await createOrderOnServerApi(authToken, {
-        items: cart,
-        customer: { ...customer, discountCode: '', discountPercentage: 0 },
-        discountPercentage: 0,
-        currentProducts: products,
-      });
-      setStoreOverlay(res.overlay);
-      if (isCustomOpsUser) {
-        await refreshServerOperations(authToken);
-      }
-      return res.order;
+    let tokenToUse = authToken;
+    if (!tokenToUse && currentUser) {
+      tokenToUse = await currentUser.getIdToken();
     }
-    return await createOrderInFirestore(
-      cart,
-      { ...customer, discountCode: '', discountPercentage: 0 },
-      0,
-      products,
-      activeCommerceConfig
-    );
+    if (!tokenToUse) {
+      throw new Error('Please sign in to place your order.');
+    }
+    const res = await createOrderOnServerApi(tokenToUse, {
+      items: cart,
+      customer: { ...customer, discountCode: '', discountPercentage: 0 },
+      discountPercentage: 0,
+      currentProducts: products,
+    });
+    setStoreOverlay(res.overlay);
+    if (isCustomOpsUser && authToken) {
+      await refreshServerOperations(authToken);
+    }
+    return res.order;
   };
 
   const totalCartItems = cart.reduce((acc, i) => acc + i.quantity, 0);
@@ -1166,9 +1023,6 @@ export default function App() {
             setStoreOverlay(res.overlay);
             setServerCommerceConfig(res.commerceConfig);
             await refreshServerOperations(authToken);
-          }
-          if (isFirebaseAdmin) {
-            await saveCommerceConfigInFirestore(cfg);
           }
           showToast('Internal e-commerce configuration saved');
         }}
